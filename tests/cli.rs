@@ -301,3 +301,46 @@ fn caps_inflate_at_declared_size() {
 	assert!(written <= declared as u64, "wrote {written} bytes");
 	let _ = fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn parallel_output_matches_single_worker_across_directory_batches() {
+	let dir = tempfile::tempdir().unwrap();
+	let ffzip = env!("CARGO_BIN_EXE_ffzip");
+	let mut names = Vec::new();
+	for i in 0..700 {
+		let name = format!("{i:04}-{}.txt", "x".repeat(80));
+		let data = format!("entry {i}\n").repeat(20 + i % 100);
+		fs::write(dir.path().join(&name), data).unwrap();
+		names.push(name);
+	}
+	let large = b"parallel deflate chunks\n".repeat(300_000);
+	fs::write(dir.path().join("large.txt"), large).unwrap();
+	names.push("large.txt".to_string());
+
+	for (threads, zip) in [("1", "serial.zip"), ("4", "parallel.zip")] {
+		assert!(Command::new(ffzip)
+			.current_dir(dir.path())
+			.args(["-j", threads, "c", zip])
+			.args(&names)
+			.status()
+			.unwrap()
+			.success());
+	}
+	assert_eq!(
+		fs::read(dir.path().join("serial.zip")).unwrap(),
+		fs::read(dir.path().join("parallel.zip")).unwrap()
+	);
+	assert!(Command::new(ffzip)
+		.current_dir(dir.path())
+		.args(["-j", "4", "x", "parallel.zip", "out"])
+		.status()
+		.unwrap()
+		.success());
+	for name in names {
+		assert_eq!(
+			fs::read(dir.path().join(&name)).unwrap(),
+			fs::read(dir.path().join("out").join(&name)).unwrap()
+		);
+	}
+}

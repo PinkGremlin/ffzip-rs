@@ -1,5 +1,7 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::{Seek, SeekFrom, Write};
 
 pub(crate) const CHUNK: usize = 1 << 20;
 pub(crate) const SLOT_BUF: usize = CHUNK + CHUNK / 8 + 4096 + 64;
@@ -50,17 +52,29 @@ pub(crate) fn get64(b: &[u8]) -> u64 {
 	u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
-pub(crate) fn write_all(f: &mut File, buf: &[u8]) -> Res<()> {
+pub(crate) fn write_all(f: &mut impl Write, buf: &[u8]) -> Res<()> {
 	f.write_all(buf).map_err(|e| format!("write: {}", e))
 }
 
 pub(crate) fn read_at(f: &mut File, off: u64, buf: &mut [u8]) -> Res<()> {
-	f.seek(SeekFrom::Start(off))
-		.map_err(|e| format!("seek: {}", e))?;
-	f.read_exact(buf).map_err(|e| format!("read: {}", e))
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::FileExt;
+		f.read_exact_at(buf, off).map_err(|e| format!("read: {}", e))
+	}
+	#[cfg(not(unix))]
+	{
+		f.seek(SeekFrom::Start(off))
+			.map_err(|e| format!("seek: {}", e))?;
+		f.read_exact(buf).map_err(|e| format!("read: {}", e))
+	}
 }
 
 pub(crate) fn file_size(f: &mut File) -> Res<u64> {
+	let meta = f.metadata().map_err(|e| format!("stat: {}", e))?;
+	if meta.is_file() {
+		return Ok(meta.len());
+	}
 	let pos = f.stream_position().map_err(|e| format!("seek: {}", e))?;
 	let sz = f.seek(SeekFrom::End(0)).map_err(|e| format!("seek: {}", e))?;
 	f.seek(SeekFrom::Start(pos))

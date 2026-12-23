@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,14 +21,43 @@ pub(crate) struct JobResult {
 	pub(crate) err: Option<String>,
 }
 
+pub(crate) struct ReorderBuffer {
+	slots: Vec<Option<JobResult>>,
+}
+
+impl ReorderBuffer {
+	pub(crate) fn new(cap: usize) -> Self {
+		let mut slots = Vec::with_capacity(cap);
+		slots.resize_with(cap, || None);
+		Self { slots }
+	}
+
+	// At most slots.len() consecutive job indices are in flight.
+	pub(crate) fn put(&mut self, result: JobResult) {
+		let i = result.idx as usize % self.slots.len();
+		debug_assert!(self.slots[i].is_none());
+		self.slots[i] = Some(result);
+	}
+
+	pub(crate) fn take(&mut self, idx: u32) -> Option<JobResult> {
+		let i = idx as usize % self.slots.len();
+		let result = self.slots[i].take();
+		debug_assert!(result.as_ref().is_none_or(|r| r.idx == idx));
+		result
+	}
+}
+
 enum Work {
 	Job(Job),
 	Stop,
 }
 
+type Finished = (JobResult, Vec<u8>);
+
 pub(crate) struct WorkerPool {
 	work_tx: SyncSender<Work>,
-	res_rx: Receiver<JobResult>,
+	res_rx: Receiver<Finished>,
+	free_input: RefCell<Vec<Vec<u8>>>,
 	handles: Vec<JoinHandle<()>>,
 	pub(crate) max_inflight: usize,
 }
@@ -36,7 +66,7 @@ impl WorkerPool {
 	pub(crate) fn new(nthreads: usize, level: Compression) -> Self {
 		let cap = nthreads + 2;
 		let (work_tx, work_rx) = mpsc::sync_channel::<Work>(cap);
-		let (res_tx, res_rx) = mpsc::sync_channel::<JobResult>(cap);
+		let (res_tx, res_rx) = mpsc::sync_channel::<Finished>(cap);
 		let rx = Arc::new(Mutex::new(work_rx));
 		let mut handles = Vec::with_capacity(nthreads);
 		for _ in 0..nthreads {
@@ -47,6 +77,7 @@ impl WorkerPool {
 		WorkerPool {
 			work_tx,
 			res_rx,
+			free_input: RefCell::new(Vec::with_capacity(cap)),
 			handles,
 			max_inflight: cap,
 		}
@@ -58,8 +89,19 @@ impl WorkerPool {
 			.expect("worker channel closed");
 	}
 
+	pub(crate) fn input_buffer(&self, len: usize) -> Vec<u8> {
+		let mut buf = self.free_input.borrow_mut().pop().unwrap_or_default();
+		buf.resize(len, 0);
+		buf
+	}
+
 	pub(crate) fn recv(&self) -> JobResult {
-		self.res_rx.recv().expect("worker channel closed")
+		let (result, input) = self.res_rx.recv().expect("worker channel closed");
+		let mut free = self.free_input.borrow_mut();
+		if free.len() < self.max_inflight {
+			free.push(input);
+		}
+		result
 	}
 }
 
@@ -74,9 +116,9 @@ impl Drop for WorkerPool {
 	}
 }
 
-fn worker_loop(rx: Arc<Mutex<Receiver<Work>>>, tx: SyncSender<JobResult>, level: Compression) {
-	let mut comp = Compress::new(level, false);
-	let mut decomp = Decompress::new(false);
+fn worker_loop(rx: Arc<Mutex<Receiver<Work>>>, tx: SyncSender<Finished>, level: Compression) {
+	let mut comp = None;
+	let mut decomp = None;
 	loop {
 		let work = {
 			let guard = rx.lock().unwrap();
@@ -87,11 +129,11 @@ fn worker_loop(rx: Arc<Mutex<Receiver<Work>>>, tx: SyncSender<JobResult>, level:
 			Ok(Work::Stop) | Err(_) => break,
 		};
 		let result = if job.inflate {
-			inflate_job(&mut decomp, &job)
+			inflate_job(decomp.get_or_insert_with(|| Decompress::new(false)), &job)
 		} else {
-			deflate_job(&mut comp, &job)
+			deflate_job(comp.get_or_insert_with(|| Compress::new(level, false)), &job)
 		};
-		if tx.send(result).is_err() {
+		if tx.send((result, job.input)).is_err() {
 			break;
 		}
 	}

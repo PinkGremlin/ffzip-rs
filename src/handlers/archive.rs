@@ -1,10 +1,48 @@
 use std::fs::File;
-use std::io::Seek;
+use std::io::{BufWriter, Seek, Write};
 
 use super::common::{
-	get16, get32, get64, put16, put32, put64, write_all, ChunkTable, Entry, Res, CHUNK,
-	EXTRA_ID, EXTRA_MAGIC, SLOT_BUF,
+	get16, get32, get64, put16, put32, put64, read_at, write_all, ChunkTable, Entry, Res, CHUNK,
+	COPY_BUF, EXTRA_ID, EXTRA_MAGIC, SLOT_BUF,
 };
+
+pub(crate) struct DirectoryReader {
+	buf: Vec<u8>,
+	off: u64,
+	len: usize,
+	end: u64,
+}
+
+impl DirectoryReader {
+	pub(crate) fn new(start: u64, end: u64) -> Self {
+		Self {
+			buf: vec![0; (end - start).min(64 * 1024) as usize],
+			off: start,
+			len: 0,
+			end,
+		}
+	}
+
+	// Local headers and file data are read between directory records.
+	pub(crate) fn read(&mut self, arc: &mut File, mut off: u64, mut dst: &mut [u8]) -> Res<()> {
+		if off > self.end || dst.len() as u64 > self.end - off {
+			return Err("central directory truncated".to_string());
+		}
+		while !dst.is_empty() {
+			if off < self.off || off - self.off >= self.len as u64 {
+				self.off = off;
+				self.len = (self.end - off).min(self.buf.len() as u64) as usize;
+				read_at(arc, off, &mut self.buf[..self.len])?;
+			}
+			let i = (off - self.off) as usize;
+			let n = dst.len().min(self.len - i);
+			dst[..n].copy_from_slice(&self.buf[i..i + n]);
+			off += n as u64;
+			dst = &mut dst[n..];
+		}
+		Ok(())
+	}
+}
 
 pub(crate) fn make_local_header(
 	name: &str,
@@ -124,9 +162,13 @@ pub(crate) fn finish_archive(out: &mut File, entries: &[Entry]) -> Res<()> {
 	let cd_start = out
 		.stream_position()
 		.map_err(|e| format!("seek: {}", e))?;
-	for e in entries {
-		let h = make_central_header(e)?;
-		write_all(out, &h)?;
+	{
+		let mut cd = BufWriter::with_capacity(COPY_BUF, &mut *out);
+		for e in entries {
+			let h = make_central_header(e)?;
+			write_all(&mut cd, &h)?;
+		}
+		cd.flush().map_err(|e| format!("write: {}", e))?;
 	}
 	let cd_end = out
 		.stream_position()

@@ -1,17 +1,18 @@
-use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crc32fast::Hasher;
 use flate2::{Compression, Decompress, FlushDecompress, Status};
 
-use super::archive::{chunk_table_valid, finish_archive, make_local_header, parse_extra};
+use super::archive::{
+	chunk_table_valid, finish_archive, make_local_header, parse_extra, DirectoryReader,
+};
 use super::common::{
 	file_size, get16, get32, get64, read_at, write_all, ChunkTable, Entry, Res, CHUNK, COPY_BUF,
 	SLOT_BUF, ZIP64_LIMIT,
 };
-use super::workers::{Job, JobResult, WorkerPool};
+use super::workers::{Job, ReorderBuffer, WorkerPool};
 
 fn normalize_arcname(name: &str) -> Res<String> {
 	let mut slashy: String = name
@@ -185,13 +186,13 @@ fn compress_entry(
 	let mut next_in = 0u64;
 	let mut next_out = 0u64;
 	let mut total_out = 0u64;
-	let mut pending: BTreeMap<u32, JobResult> = BTreeMap::new();
+	let mut pending = ReorderBuffer::new(pool.max_inflight);
 	while next_out < nchunks64 {
 		while next_in < nchunks64 && next_in - next_out < pool.max_inflight as u64 {
 			let off = next_in * CHUNK as u64;
 			let left = size - off;
 			let len = left.min(CHUNK as u64) as usize;
-			let mut buf = vec![0u8; len];
+			let mut buf = pool.input_buffer(len);
 			read_at(fdin, off, &mut buf)?;
 			pool.submit(Job {
 				idx: next_in as u32,
@@ -205,8 +206,8 @@ fn compress_entry(
 		if let Some(err) = res.err {
 			return Err(err);
 		}
-		pending.insert(res.idx, res);
-		while let Some(r) = pending.remove(&(next_out as u32)) {
+		pending.put(res);
+		while let Some(r) = pending.take(next_out as u32) {
 						crc_acc.combine(&Hasher::new_with_initial_len(r.crc, (size - next_out * CHUNK as u64).min(CHUNK as u64)));
 			if use_extra {
 				if r.output.len() > u32::MAX as usize {
@@ -277,11 +278,14 @@ fn compress_small_run(
 	out: &mut File,
 	entries: &mut Vec<Entry>,
 ) -> Res<()> {
+	let mut local_off = out.stream_position().map_err(|e| format!("seek: {}", e))?;
+	let mut out = BufWriter::with_capacity(COPY_BUF, out);
+	let mut stored = Vec::new();
 	let count = files.len();
 	let mut sizes = vec![0u64; count];
 	let mut next_in = 0usize;
 	let mut next_out = 0usize;
-	let mut pending: BTreeMap<u32, JobResult> = BTreeMap::new();
+	let mut pending = ReorderBuffer::new(pool.max_inflight);
 	while next_out < count {
 		while next_in < count && next_in - next_out < pool.max_inflight {
 			let path = &files[next_in];
@@ -290,7 +294,7 @@ fn compress_small_run(
 			if size == 0 || size > CHUNK as u64 {
 				return Err("small batch size changed".to_string());
 			}
-			let mut buf = vec![0u8; size as usize];
+			let mut buf = pool.input_buffer(size as usize);
 			input
 				.read_exact(&mut buf)
 				.map_err(|e| format!("read {}: {}", path, e))?;
@@ -307,51 +311,38 @@ fn compress_small_run(
 		if let Some(err) = res.err {
 			return Err(err);
 		}
-		pending.insert(res.idx, res);
-		while let Some(r) = pending.remove(&(next_out as u32)) {
+		pending.put(res);
+		while let Some(r) = pending.take(next_out as u32) {
 			let path = &files[next_out];
 			let size = sizes[next_out];
 			let name = normalize_arcname(path)?;
-			let local_off = out
-				.stream_position()
-				.map_err(|e| format!("seek: {}", e))?;
-			let comp_len = r.output.len() as u64;
-			if comp_len >= size {
-				let h = make_local_header(&name, 0, r.crc, size, size, false, false, 0, &[])?;
-				write_all(out, &h)?;
+			let (method, payload) = if r.output.len() as u64 >= size {
 				let mut input = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
-				let mut buf = vec![0u8; size as usize];
-				input
-					.read_exact(&mut buf)
+				stored.resize(size as usize, 0);
+				input.read_exact(&mut stored)
 					.map_err(|e| format!("read {}: {}", path, e))?;
-				write_all(out, &buf)?;
-				entries.push(Entry {
-					name,
-					local_off,
-					comp_size: size,
-					uncomp_size: size,
-					crc: r.crc,
-					method: 0,
-					zip64_local: false,
-				});
+				(0, stored.as_slice())
 			} else {
-				let h = make_local_header(&name, 8, r.crc, comp_len, size, false, false, 0, &[])?;
-				write_all(out, &h)?;
-				write_all(out, &r.output)?;
-				entries.push(Entry {
-					name,
-					local_off,
-					comp_size: comp_len,
-					uncomp_size: size,
-					crc: r.crc,
-					method: 8,
-					zip64_local: false,
-				});
-			}
+				(8, r.output.as_slice())
+			};
+			let comp_size = payload.len() as u64;
+			let h = make_local_header(&name, method, r.crc, comp_size, size, false, false, 0, &[])?;
+			write_all(&mut out, &h)?;
+			write_all(&mut out, payload)?;
+			entries.push(Entry {
+				name,
+				local_off,
+				comp_size,
+				uncomp_size: size,
+				crc: r.crc,
+				method,
+				zip64_local: false,
+			});
+			local_off += h.len() as u64 + comp_size;
 			next_out += 1;
 		}
 	}
-	Ok(())
+	out.flush().map_err(|e| format!("write: {}", e))
 }
 
 fn extract_chunked(
@@ -370,11 +361,11 @@ fn extract_chunked(
 	let mut next_out = 0u64;
 	let mut total = 0u64;
 	let mut crc_acc = Hasher::new();
-	let mut pending: BTreeMap<u32, JobResult> = BTreeMap::new();
+	let mut pending = ReorderBuffer::new(pool.max_inflight);
 	while next_out < n {
 		while next_in < n && next_in - next_out < pool.max_inflight as u64 {
 			let clen = ct.sizes[next_in as usize] as usize;
-			let mut buf = vec![0u8; clen];
+			let mut buf = pool.input_buffer(clen);
 			read_at(arc, read_off, &mut buf)?;
 			read_off += clen as u64;
 			pool.submit(Job {
@@ -389,8 +380,8 @@ fn extract_chunked(
 		if let Some(err) = res.err {
 			return Err(err);
 		}
-		pending.insert(res.idx, res);
-		while let Some(r) = pending.remove(&(next_out as u32)) {
+		pending.put(res);
+		while let Some(r) = pending.take(next_out as u32) {
 			let remain = uncomp_size - next_out * chunk;
 			let expect = remain.min(chunk) as usize;
 			if r.output.len() != expect {
@@ -501,17 +492,17 @@ fn drain_small_extract(pool: &WorkerPool, root: &Path, pending: &mut Vec<Pending
 	if pending.is_empty() {
 		return Ok(());
 	}
-	let mut results: BTreeMap<u32, JobResult> = BTreeMap::new();
-	while results.len() < pending.len() {
+	let mut results = ReorderBuffer::new(pending.len());
+	for _ in 0..pending.len() {
 		let res = pool.recv();
 		if let Some(err) = res.err {
 			return Err(err);
 		}
-		results.insert(res.idx, res);
+		results.put(res);
 	}
 	for item in pending.drain(..) {
 		let r = results
-			.remove(&item.idx)
+			.take(item.idx)
 			.ok_or_else(|| "missing job result".to_string())?;
 		if r.output.len() as u64 != item.uncomp_size {
 			return Err("inflated size mismatch".to_string());
@@ -609,6 +600,10 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 		return Err(format!("not a directory: {}", outdir));
 	}
 	let pool = WorkerPool::new(nthreads, Compression::best());
+	let mut directory = DirectoryReader::new(cd_off, cd_end);
+	let mut name_bytes = Vec::new();
+	let mut ex = Vec::new();
+	let mut lexb = Vec::new();
 	let mut pending_small: Vec<PendingSmall> = Vec::new();
 	let mut cd_pos = cd_off;
 	for _ in 0..count {
@@ -619,7 +614,7 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 			return Err("central directory truncated".to_string());
 		}
 		let mut ch = [0u8; 46];
-		read_at(&mut arc, cd_pos, &mut ch)?;
+		directory.read(&mut arc, cd_pos, &mut ch)?;
 		if get32(&ch) != 0x0201_4b50 {
 			return Err("bad central directory".to_string());
 		}
@@ -642,13 +637,11 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 		if next_cd > cd_end {
 			return Err("central directory truncated".to_string());
 		}
-		let mut name_bytes = vec![0u8; fnlen];
-		read_at(&mut arc, hdr_end, &mut name_bytes)?;
-		let name = String::from_utf8_lossy(&name_bytes).into_owned();
-		let mut ex = vec![0u8; exlen];
-		if exlen > 0 {
-			read_at(&mut arc, hdr_end + fnlen as u64, &mut ex)?;
-		}
+		name_bytes.resize(fnlen, 0);
+		directory.read(&mut arc, hdr_end, &mut name_bytes)?;
+		let name = String::from_utf8_lossy(&name_bytes);
+		ex.resize(exlen, 0);
+		directory.read(&mut arc, hdr_end + fnlen as u64, &mut ex)?;
 		parse_extra(&ex, &mut uncomp_size, &mut comp_size, &mut local_off, true);
 		cd_pos = next_cd;
 		if name.ends_with('/') {
@@ -681,7 +674,7 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 		if data_off > fsize || comp_size > fsize - data_off {
 			return Err("entry data out of bounds".to_string());
 		}
-		let mut lexb = vec![0u8; lex as usize];
+		lexb.resize(lex as usize, 0);
 		if lex > 0 {
 			read_at(&mut arc, local_off + 30 + lfn, &mut lexb)?;
 		}
@@ -694,7 +687,7 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 			&& comp_size <= SLOT_BUF as u64
 		{
 			let idx = pending_small.len() as u32;
-			let mut cbuf = vec![0u8; comp_size as usize];
+			let mut cbuf = pool.input_buffer(comp_size as usize);
 			read_at(&mut arc, data_off, &mut cbuf)?;
 			pool.submit(Job {
 				idx,
