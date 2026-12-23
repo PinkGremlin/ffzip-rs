@@ -18,27 +18,28 @@ Binary: `target/release/ffzip`
 ## Usage
 
 ```
-ffzip [-j threads] c <archive.zip> <file>...
+ffzip [-j threads] [-l|--level 0..9] c <archive.zip> <file>...
 ffzip [-j threads] x <archive.zip> [outdir]
 ```
 
 - `c` creates an archive from one or more files.
 - `x` extracts an archive into `outdir` (default: current directory).
 - `-j N` sets worker threads (default: all available cores).
+- `-l N` or `--level N` sets the compression level for `c`. `0` stores files as-is, `1` is fastest, and `9` (default) favors smaller archives.
 
 ```sh
 ffzip c backup.zip notes.txt data.bin
 ffzip x backup.zip restored
-ffzip -j 8 c big.zip file1.bin file2.bin
+ffzip -j 8 --level 1 c big.zip file1.bin file2.bin
 ```
 
 ## Behavior
 
 - Incompressible files are stored uncompressed.
-- CRC32 is verified on extraction.
+- Extraction verifies each file's CRC32 before replacing an existing file.
 - Memory usage is bounded regardless of file size.
 - ZIP64 is supported for large files and archives.
-- Extraction rejects absolute paths and `..` traversal.
+- Extraction rejects absolute paths, `..` traversal, and symlink targets.
 
 ## Performance
 
