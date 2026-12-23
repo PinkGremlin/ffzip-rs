@@ -33,7 +33,7 @@ pub(crate) struct WorkerPool {
 }
 
 impl WorkerPool {
-	pub(crate) fn new(nthreads: usize) -> Self {
+	pub(crate) fn new(nthreads: usize, level: Compression) -> Self {
 		let cap = nthreads + 2;
 		let (work_tx, work_rx) = mpsc::sync_channel::<Work>(cap);
 		let (res_tx, res_rx) = mpsc::sync_channel::<JobResult>(cap);
@@ -42,7 +42,7 @@ impl WorkerPool {
 		for _ in 0..nthreads {
 			let rx = Arc::clone(&rx);
 			let tx = res_tx.clone();
-			handles.push(thread::spawn(move || worker_loop(rx, tx)));
+			handles.push(thread::spawn(move || worker_loop(rx, tx, level)));
 		}
 		WorkerPool {
 			work_tx,
@@ -74,8 +74,8 @@ impl Drop for WorkerPool {
 	}
 }
 
-fn worker_loop(rx: Arc<Mutex<Receiver<Work>>>, tx: SyncSender<JobResult>) {
-	let mut comp = Compress::new(Compression::best(), false);
+fn worker_loop(rx: Arc<Mutex<Receiver<Work>>>, tx: SyncSender<JobResult>, level: Compression) {
+	let mut comp = Compress::new(level, false);
 	let mut decomp = Decompress::new(false);
 	loop {
 		let work = {

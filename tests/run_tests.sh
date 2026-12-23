@@ -39,7 +39,7 @@ python3 "$ROOT/tests/interop.py" archive.zip \
 	in/text.csv=in/text.csv in/random.bin=in/random.bin \
 	in/empty.bin=in/empty.bin in/sub/nested.txt=in/sub/nested.txt
 
-mkdir own unz sev
+mkdir own unz
 "$FZIP" x archive.zip own
 unzip -q archive.zip -d unz
 if command -v 7z >/dev/null; then

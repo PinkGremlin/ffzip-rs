@@ -203,7 +203,11 @@ pub(crate) fn parse_extra(
 		} else if id == EXTRA_ID && len >= 12 && get32(d) == EXTRA_MAGIC {
 			let chunk = get32(&d[4..]);
 			let n = get32(&d[8..]);
-			if chunk > 0 && len == 12 + 4 * n as usize {
+			let fits = (n as usize)
+				.checked_mul(4)
+				.and_then(|v| v.checked_add(12))
+				== Some(len);
+			if chunk > 0 && fits {
 				let mut sizes = Vec::with_capacity(n as usize);
 				for i in 0..n as usize {
 					sizes.push(get32(&d[12 + 4 * i..]));
@@ -225,7 +229,7 @@ pub(crate) fn chunk_table_valid(ct: &ChunkTable, uncomp_size: u64, comp_size: u6
 		return false;
 	}
 	let chunks = ct.chunk as u64;
-	if (uncomp_size + chunks - 1) / chunks != ct.nchunks as u64 {
+	if uncomp_size.div_ceil(chunks) != ct.nchunks as u64 {
 		return false;
 	}
 	if ct.sizes.len() != ct.nchunks as usize {
@@ -236,7 +240,10 @@ pub(crate) fn chunk_table_valid(ct: &ChunkTable, uncomp_size: u64, comp_size: u6
 		if s == 0 || s as usize > SLOT_BUF {
 			return false;
 		}
-		sum += s as u64;
+		sum = match sum.checked_add(s as u64) {
+			Some(v) => v,
+			None => return false,
+		};
 	}
 	sum == comp_size
 }

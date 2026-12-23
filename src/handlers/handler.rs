@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use crc32fast::Hasher;
-use flate2::{Decompress, FlushDecompress, Status};
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 
 use super::archive::{chunk_table_valid, finish_archive, make_local_header, parse_extra};
 use super::common::{
@@ -24,10 +24,106 @@ fn normalize_arcname(name: &str) -> Res<String> {
 	while slashy.starts_with("./") {
 		slashy.drain(..2);
 	}
-	if slashy.is_empty() {
-		return Err(format!("bad filename {}", name));
+	if slashy.is_empty() || slashy.split('/').any(|part| part == "..") {
+		return Err(format!("unsafe filename {}", name));
 	}
 	Ok(slashy)
+}
+
+fn out_path(outdir: &Path, name: &str) -> Res<PathBuf> {
+	let slashy = name.replace('\\', "/");
+	let p = Path::new(&slashy);
+	if p.is_absolute() || slashy.starts_with('/') {
+		return Err(format!("unsafe path {}", name));
+	}
+	let mut rel = PathBuf::new();
+	for comp in p.components() {
+		match comp {
+			Component::Normal(c) => rel.push(c),
+			Component::CurDir => {}
+			Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+				return Err(format!("unsafe path {}", name));
+			}
+		}
+	}
+	if rel.as_os_str().is_empty() {
+		return Err("bad entry name".to_string());
+	}
+	Ok(outdir.join(rel))
+}
+
+fn ensure_dir(root: &Path, dir: &Path) -> Res<()> {
+	let rel = dir
+		.strip_prefix(root)
+		.map_err(|_| format!("path escapes output dir: {}", dir.display()))?;
+	let mut cur = root.to_path_buf();
+	for comp in rel.components() {
+		let Component::Normal(c) = comp else {
+			return Err(format!("bad output path {}", dir.display()));
+		};
+		cur.push(c);
+		match fs::symlink_metadata(&cur) {
+			Ok(m) if m.file_type().is_symlink() => {
+				return Err(format!("refusing symlink {}", cur.display()));
+			}
+			Ok(m) if !m.is_dir() => {
+				return Err(format!("not a directory: {}", cur.display()));
+			}
+			Ok(_) => {}
+			Err(e) if e.kind() == ErrorKind::NotFound => match fs::create_dir(&cur) {
+				Ok(()) => {}
+				Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+					let m = fs::symlink_metadata(&cur)
+						.map_err(|e| format!("stat {}: {}", cur.display(), e))?;
+					if m.file_type().is_symlink() || !m.is_dir() {
+						return Err(format!("unsafe directory {}", cur.display()));
+					}
+				}
+				Err(e) => return Err(format!("mkdir {}: {}", cur.display(), e)),
+			},
+			Err(e) => return Err(format!("stat {}: {}", cur.display(), e)),
+		}
+	}
+	let canon =
+		fs::canonicalize(dir).map_err(|e| format!("resolve {}: {}", dir.display(), e))?;
+	if !canon.starts_with(root) {
+		return Err(format!("path escapes output dir: {}", dir.display()));
+	}
+	Ok(())
+}
+
+fn write_out(root: &Path, path: &Path, write: impl FnOnce(&mut File) -> Res<()>) -> Res<()> {
+	let parent = path
+		.parent()
+		.ok_or_else(|| format!("bad output path {}", path.display()))?;
+	ensure_dir(root, parent)?;
+	match fs::symlink_metadata(path) {
+		Ok(m) => {
+			if m.file_type().is_symlink() {
+				return Err(format!("refusing symlink {}", path.display()));
+			}
+			if !m.is_file() {
+				return Err(format!("not a regular file: {}", path.display()));
+			}
+		}
+		Err(e) if e.kind() == ErrorKind::NotFound => {}
+		Err(e) => return Err(format!("stat {}: {}", path.display(), e)),
+	}
+
+	// Stage beside the destination so a failed write or CRC check leaves it alone.
+	let mut builder = tempfile::Builder::new();
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::PermissionsExt;
+		builder.permissions(fs::Permissions::from_mode(0o666));
+	}
+	let mut tmp = builder
+		.tempfile_in(parent)
+		.map_err(|e| format!("create temporary file in {}: {}", parent.display(), e))?;
+	write(tmp.as_file_mut())?;
+	tmp.persist(path)
+		.map_err(|e| format!("replace {}: {}", path.display(), e.error))?;
+	Ok(())
 }
 
 fn compress_entry(
@@ -269,27 +365,6 @@ fn compress_small_run(
 	Ok(())
 }
 
-fn out_path(outdir: &str, name: &str) -> Res<PathBuf> {
-	let p = Path::new(name);
-	if p.is_absolute() || name.starts_with('/') || name.starts_with('\\') {
-		return Err(format!("unsafe path {}", name));
-	}
-	let mut rel = PathBuf::new();
-	for comp in p.components() {
-		match comp {
-			Component::Normal(c) => rel.push(c),
-			Component::CurDir => {}
-			Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-				return Err(format!("unsafe path {}", name));
-			}
-		}
-	}
-	if rel.as_os_str().is_empty() {
-		return Err("bad entry name".to_string());
-	}
-	Ok(Path::new(outdir).join(rel))
-}
-
 fn extract_chunked(
 	pool: &WorkerPool,
 	arc: &mut File,
@@ -395,6 +470,9 @@ fn extract_serial(
 			let dout = (z.total_out() - before_out) as usize;
 			in_pos += din;
 			if dout > 0 {
+				if dout as u64 > uncomp_size - total {
+					return Err("inflated size mismatch".to_string());
+				}
 				hasher.update(&outbuf[..dout]);
 				write_all(out, &outbuf[..dout])?;
 				total += dout as u64;
@@ -430,7 +508,7 @@ struct PendingSmall {
 	want_crc: u32,
 }
 
-fn drain_small_extract(pool: &WorkerPool, pending: &mut Vec<PendingSmall>) -> Res<()> {
+fn drain_small_extract(pool: &WorkerPool, root: &Path, pending: &mut Vec<PendingSmall>) -> Res<()> {
 	if pending.is_empty() {
 		return Ok(());
 	}
@@ -452,15 +530,7 @@ fn drain_small_extract(pool: &WorkerPool, pending: &mut Vec<PendingSmall>) -> Re
 		if r.crc != item.want_crc {
 			return Err("crc/size mismatch".to_string());
 		}
-		if let Some(parent) = item.path.parent() {
-			if !parent.as_os_str().is_empty() {
-				fs::create_dir_all(parent)
-					.map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
-			}
-		}
-		let mut out = File::create(&item.path)
-			.map_err(|e| format!("create {}: {}", item.path.display(), e))?;
-		write_all(&mut out, &r.output)?;
+		write_out(root, &item.path, |out| write_all(out, &r.output))?;
 	}
 	Ok(())
 }
@@ -488,23 +558,41 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 	}
 	let eocd_rel = eocd_rel.ok_or_else(|| "eocd not found".to_string())?;
 	let eocd_off = fsize - tail_len as u64 + eocd_rel as u64;
+	let disk = get16(&buf[eocd_rel + 4..]);
+	let cd_disk = get16(&buf[eocd_rel + 6..]);
+	if disk != 0 || cd_disk != 0 {
+		return Err("multi-disk archive not supported".to_string());
+	}
 	let count16 = get16(&buf[eocd_rel + 10..]);
 	let cd_size32 = get32(&buf[eocd_rel + 12..]);
 	let cd_off32 = get32(&buf[eocd_rel + 16..]);
 	let mut count = count16 as u64;
+	let mut cd_size = cd_size32 as u64;
 	let mut cd_off = cd_off32 as u64;
 	let need64 = count16 == 0xFFFF || cd_size32 == 0xFFFF_FFFF || cd_off32 == 0xFFFF_FFFF;
 	if eocd_off >= 20 {
 		let mut loc = [0u8; 20];
 		read_at(&mut arc, eocd_off - 20, &mut loc)?;
 		if get32(&loc) == 0x0706_4b50 {
+			let zdisk = get32(&loc[4..]);
+			let ztotal = get32(&loc[16..]);
+			if zdisk != 0 || ztotal > 1 {
+				return Err("multi-disk archive not supported".to_string());
+			}
 			let zoff = get64(&loc[8..]);
 			let mut z = [0u8; 56];
+			if zoff > fsize || fsize - zoff < 56 {
+				return Err("bad zip64 eocd".to_string());
+			}
 			read_at(&mut arc, zoff, &mut z)?;
 			if get32(&z) != 0x0606_4b50 {
 				return Err("bad zip64 eocd".to_string());
 			}
+			if get32(&z[16..]) != 0 || get32(&z[20..]) != 0 {
+				return Err("multi-disk archive not supported".to_string());
+			}
 			count = get64(&z[32..]);
+			cd_size = get64(&z[40..]);
 			cd_off = get64(&z[48..]);
 		} else if need64 {
 			return Err("zip64 locator missing".to_string());
@@ -512,11 +600,35 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 	} else if need64 {
 		return Err("zip64 locator missing".to_string());
 	}
+	if cd_off > fsize || cd_size > fsize - cd_off {
+		return Err("bad central directory bounds".to_string());
+	}
+	let cd_end = cd_off + cd_size;
+	if cd_end > eocd_off {
+		return Err("central directory overlaps eocd".to_string());
+	}
+	if count > cd_size / 46 {
+		return Err("bad entry count".to_string());
+	}
 	drop(buf);
-	let pool = WorkerPool::new(nthreads);
+	fs::create_dir_all(outdir).map_err(|e| format!("mkdir {}: {}", outdir, e))?;
+	let root = fs::canonicalize(outdir).map_err(|e| format!("resolve {}: {}", outdir, e))?;
+	if !fs::metadata(&root)
+		.map_err(|e| format!("stat {}: {}", outdir, e))?
+		.is_dir()
+	{
+		return Err(format!("not a directory: {}", outdir));
+	}
+	let pool = WorkerPool::new(nthreads, Compression::best());
 	let mut pending_small: Vec<PendingSmall> = Vec::new();
 	let mut cd_pos = cd_off;
 	for _ in 0..count {
+		let hdr_end = cd_pos
+			.checked_add(46)
+			.ok_or_else(|| "bad central directory".to_string())?;
+		if hdr_end > cd_end {
+			return Err("central directory truncated".to_string());
+		}
 		let mut ch = [0u8; 46];
 		read_at(&mut arc, cd_pos, &mut ch)?;
 		if get32(&ch) != 0x0201_4b50 {
@@ -530,19 +642,39 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 		let exlen = get16(&ch[30..]) as usize;
 		let comlen = get16(&ch[32..]) as usize;
 		let mut local_off = get32(&ch[42..]) as u64;
+		let rec_len = 46usize
+			.checked_add(fnlen)
+			.and_then(|v| v.checked_add(exlen))
+			.and_then(|v| v.checked_add(comlen))
+			.ok_or_else(|| "bad central directory".to_string())? as u64;
+		let next_cd = cd_pos
+			.checked_add(rec_len)
+			.ok_or_else(|| "bad central directory".to_string())?;
+		if next_cd > cd_end {
+			return Err("central directory truncated".to_string());
+		}
 		let mut name_bytes = vec![0u8; fnlen];
-		read_at(&mut arc, cd_pos + 46, &mut name_bytes)?;
+		read_at(&mut arc, hdr_end, &mut name_bytes)?;
 		let name = String::from_utf8_lossy(&name_bytes).into_owned();
 		let mut ex = vec![0u8; exlen];
 		if exlen > 0 {
-			read_at(&mut arc, cd_pos + 46 + fnlen as u64, &mut ex)?;
+			read_at(&mut arc, hdr_end + fnlen as u64, &mut ex)?;
 		}
 		parse_extra(&ex, &mut uncomp_size, &mut comp_size, &mut local_off, true);
-		cd_pos += 46 + fnlen as u64 + exlen as u64 + comlen as u64;
+		cd_pos = next_cd;
 		if name.ends_with('/') {
 			continue;
 		}
-		let path = out_path(outdir, &name)?;
+		if method != 0 && method != 8 {
+			return Err(format!("unsupported method {}", method));
+		}
+		if method == 0 && comp_size != uncomp_size {
+			return Err("store size mismatch".to_string());
+		}
+		let path = out_path(&root, &name)?;
+		if local_off > fsize || fsize - local_off < 30 {
+			return Err("bad local header".to_string());
+		}
 		let mut lh = [0u8; 30];
 		read_at(&mut arc, local_off, &mut lh)?;
 		if get32(&lh) != 0x0403_4b50 {
@@ -552,13 +684,20 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 		let lex = get16(&lh[28..]) as u64;
 		let mut lusize = get32(&lh[22..]) as u64;
 		let mut lcsize = get32(&lh[18..]) as u64;
+		let data_off = local_off
+			.checked_add(30)
+			.and_then(|v| v.checked_add(lfn))
+			.and_then(|v| v.checked_add(lex))
+			.ok_or_else(|| "bad local header".to_string())?;
+		if data_off > fsize || comp_size > fsize - data_off {
+			return Err("entry data out of bounds".to_string());
+		}
 		let mut lexb = vec![0u8; lex as usize];
 		if lex > 0 {
 			read_at(&mut arc, local_off + 30 + lfn, &mut lexb)?;
 		}
 		let mut unused_off = 0u64;
 		let ct = parse_extra(&lexb, &mut lusize, &mut lcsize, &mut unused_off, false);
-		let data_off = local_off + 30 + lfn + lex;
 		if method == 8
 			&& uncomp_size > 0
 			&& uncomp_size <= CHUNK as u64
@@ -581,55 +720,82 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 				want_crc,
 			});
 			if pending_small.len() >= pool.max_inflight {
-				drain_small_extract(&pool, &mut pending_small)?;
+				drain_small_extract(&pool, &root, &mut pending_small)?;
 			}
 			continue;
 		}
-		drain_small_extract(&pool, &mut pending_small)?;
-		if let Some(parent) = path.parent() {
-			if !parent.as_os_str().is_empty() {
-				fs::create_dir_all(parent)
-					.map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
+		drain_small_extract(&pool, &root, &mut pending_small)?;
+		let table = ct
+			.as_ref()
+			.filter(|table| method == 8 && chunk_table_valid(table, uncomp_size, comp_size));
+		write_out(&root, &path, |out| {
+			if let Some(table) = table {
+				return extract_chunked(
+					&pool, &mut arc, out, data_off, uncomp_size, want_crc, table,
+				);
 			}
-		}
-		let mut out = File::create(&path)
-			.map_err(|e| format!("create {}: {}", path.display(), e))?;
-		let mut done = false;
-		if let Some(ref table) = ct {
-			if chunk_table_valid(table, uncomp_size, comp_size) {
-				extract_chunked(
-					&pool,
-					&mut arc,
-					&mut out,
-					data_off,
-					uncomp_size,
-					want_crc,
-					table,
-				)?;
-				done = true;
-			}
-		}
-		if !done {
 			extract_serial(
 				&mut arc,
-				&mut out,
+				out,
 				data_off,
 				method,
 				comp_size,
 				uncomp_size,
 				want_crc,
-			)?;
-		}
+			)
+		})?;
 	}
-	drain_small_extract(&pool, &mut pending_small)?;
+	drain_small_extract(&pool, &root, &mut pending_small)?;
 	drop(pool);
 	Ok(())
 }
 
-pub fn handle_compress(archive: &str, files: &[String], nthreads: usize) -> Res<()> {
+fn store_entry(out: &mut File, path: &str, buf: &mut [u8]) -> Res<Entry> {
+	let mut input = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
+	let name = normalize_arcname(path)?;
+	let size = file_size(&mut input)?;
+	let zip64_local = size >= ZIP64_LIMIT;
+	let local_off = out.stream_position().map_err(|e| format!("seek: {}", e))?;
+	let h = make_local_header(&name, 0, 0, size, size, zip64_local, false, 0, &[])?;
+	write_all(out, &h)?;
+
+	let mut hasher = Hasher::new();
+	let mut left = size;
+	while left > 0 {
+		let n = left.min(buf.len() as u64) as usize;
+		input.read_exact(&mut buf[..n]).map_err(|e| format!("read {}: {}", path, e))?;
+		hasher.update(&buf[..n]);
+		write_all(out, &buf[..n])?;
+		left -= n as u64;
+	}
+	let crc = hasher.finalize();
+	out.seek(SeekFrom::Start(local_off)).map_err(|e| format!("seek: {}", e))?;
+	let h = make_local_header(&name, 0, crc, size, size, zip64_local, false, 0, &[])?;
+	write_all(out, &h)?;
+	out.seek(SeekFrom::End(0)).map_err(|e| format!("seek: {}", e))?;
+
+	Ok(Entry {
+		name,
+		local_off,
+		comp_size: size,
+		uncomp_size: size,
+		crc,
+		method: 0,
+		zip64_local,
+	})
+}
+
+pub fn handle_compress(archive: &str, files: &[String], nthreads: usize, level: u32) -> Res<()> {
 	let mut out = File::create(archive).map_err(|e| format!("create {}: {}", archive, e))?;
-	let pool = WorkerPool::new(nthreads);
 	let mut entries = Vec::with_capacity(files.len());
+	if level == 0 {
+		let mut buf = vec![0u8; COPY_BUF];
+		for path in files {
+			entries.push(store_entry(&mut out, path, &mut buf)?);
+		}
+		return finish_archive(&mut out, &entries);
+	}
+	let pool = WorkerPool::new(nthreads, Compression::new(level));
 	let mut i = 0usize;
 	while i < files.len() {
 		let mut input =
