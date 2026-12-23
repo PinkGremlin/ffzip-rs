@@ -83,6 +83,8 @@ fn roundtrip_multi_file() {
 		.status()
 		.unwrap();
 	assert!(status.success());
+	let bytes = fs::read(dir.join("out.zip")).unwrap();
+	assert_eq!(&bytes[28..30], &[0, 0]);
 	let status = Command::new(ffzip)
 		.current_dir(&dir)
 		.args(["x", "out.zip", "extracted"])
@@ -166,6 +168,7 @@ fn compression_levels_roundtrip() {
 		assert!(status.success());
 		let bytes = fs::read(dir.join(&zip)).unwrap();
 		assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), method);
+		assert_eq!(&bytes[28..30], &[0, 0]);
 		let out = format!("out{level}");
 		assert!(Command::new(ffzip)
 			.current_dir(&dir)

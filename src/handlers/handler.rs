@@ -157,7 +157,7 @@ fn compress_entry(
 	if nchunks64 > u32::MAX as u64 {
 		return Err("file too large".to_string());
 	}
-	let use_extra = nchunks64 <= ((65535usize - 4 - 12) / 4) as u64;
+	let use_extra = nchunks64 > 1 && nchunks64 <= ((65535usize - 4 - 12) / 4) as u64;
 	let nchunks = nchunks64 as u32;
 	let zip64_local = uncomp_size >= ZIP64_LIMIT;
 	let mut csizes = if use_extra {
@@ -335,18 +335,7 @@ fn compress_small_run(
 					zip64_local: false,
 				});
 			} else {
-				let csizes = [comp_len as u32];
-				let h = make_local_header(
-					&name,
-					8,
-					r.crc,
-					comp_len,
-					size,
-					false,
-					true,
-					1,
-					&csizes,
-				)?;
+				let h = make_local_header(&name, 8, r.crc, comp_len, size, false, false, 0, &[])?;
 				write_all(out, &h)?;
 				write_all(out, &r.output)?;
 				entries.push(Entry {
