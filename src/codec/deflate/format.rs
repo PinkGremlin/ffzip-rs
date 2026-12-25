@@ -63,7 +63,7 @@ pub(crate) fn match_saving(len: usize, dist: usize) -> i32 {
 pub(crate) fn dist_info(dist: u16) -> (u8, u16, u8) {
 	let d = dist as u32 - 1;
 	if d < 4 {
-		return (d as u8, d as u16, 0);
+		return (d as u8, 0, 0);
 	}
 	let bit = 31 - d.leading_zeros();
 	let symbol = (bit * 2 + ((d >> (bit - 1)) & 1)) as u8;

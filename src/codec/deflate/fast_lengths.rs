@@ -226,8 +226,3 @@ pub fn into<const MODE: u8>(freq: &[u32], max_bits: u8, lens: &mut [u8]) {
 		fill::<290, MODE>(freq, max_bits, lens)
 	}
 }
-pub fn lengths<const MODE: u8>(freq: &[u32], max_bits: u8) -> Vec<u8> {
-	let mut out = vec![0; freq.len()];
-	into::<MODE>(freq, max_bits, &mut out);
-	out
-}

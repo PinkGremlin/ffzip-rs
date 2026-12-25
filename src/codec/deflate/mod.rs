@@ -3,7 +3,7 @@ mod fast_lengths;
 pub(crate) mod format;
 mod huffman;
 
-pub(crate) use huffman::{emit_block, stored_blocks};
+pub(crate) use huffman::{encode_blocks, stored_blocks};
 use bits::Bits;
 
 const END: usize = 256;

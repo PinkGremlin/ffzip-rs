@@ -1,5 +1,4 @@
-use super::deflate::bits::Bits;
-use super::deflate::{emit_block, encode_periodic, stored_blocks};
+use super::deflate::{encode_blocks, encode_periodic, stored_blocks};
 use super::matching::{Matcher, short_period};
 
 const MATCH_TAG: u32 = 0x8000_0000;
@@ -141,15 +140,6 @@ impl Encoder {
 		if matches == 0 {
 			return stored_blocks(input, last);
 		}
-		let mut bits = Bits::new(input.len() / 2 + 64);
-		emit_block(&self.tokens, last, &mut bits);
-		if last {
-			return bits.finish();
-		}
-		// Empty stored block marks the sync-flush boundary between chunks.
-		bits.put(0, 3);
-		let mut out = bits.finish();
-		out.extend_from_slice(&[0, 0, 0xff, 0xff]);
-		out
+		encode_blocks(input, &self.tokens, last)
 	}
 }
