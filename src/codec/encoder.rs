@@ -23,7 +23,7 @@ fn tuning(level: u32) -> Tuning {
 		6 => Tuning { depth: 10, nice: 32, lazy_depth: 4, lazy_max: 128, max_match: 258 },
 		7 => Tuning { depth: 12, nice: 32, lazy_depth: 4, lazy_max: 258, max_match: 258 },
 		8 => Tuning { depth: 14, nice: 32, lazy_depth: 4, lazy_max: 258, max_match: 258 },
-		_ => Tuning { depth: 16, nice: 32, lazy_depth: 4, lazy_max: 258, max_match: 258 },
+		_ => Tuning { depth: 32, nice: 32, lazy_depth: 4, lazy_max: 258, max_match: 258 },
 	}
 }
 

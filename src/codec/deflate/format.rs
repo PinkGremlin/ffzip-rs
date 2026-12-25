@@ -26,13 +26,25 @@ const fn len_index_table() -> [u8; 259] {
 
 pub(crate) const LEN_INDEX: [u8; 259] = len_index_table();
 
+const fn length_cost_table() -> [u8; 259] {
+	let mut table = [0u8; 259];
+	let mut len = 3usize;
+	while len <= MAX_MATCH {
+		let i = LEN_INDEX[len] as usize;
+		let code = if i <= 22 { 7 } else { 8 };
+		let extra = if i < 8 || i == 28 { 0 } else { (i - 4) / 4 };
+		table[len] = (code + extra) as u8;
+		len += 1;
+	}
+	table
+}
+
+const LEN_COST: [u8; 259] = length_cost_table();
+
 #[inline]
 pub(crate) fn match_bits(len: usize, dist: usize) -> usize {
-	let i = LEN_INDEX[len] as usize;
-	let code = if i <= 22 { 7 } else { 8 };
-	let extra = if i < 8 || i == 28 { 0 } else { (i - 4) / 4 };
 	let dist_extra = if dist <= 4 { 0 } else { (dist - 1).ilog2() as usize - 1 };
-	code + extra + 5 + dist_extra
+	LEN_COST[len] as usize + 5 + dist_extra
 }
 
 #[inline]

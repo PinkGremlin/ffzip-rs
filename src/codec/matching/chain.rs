@@ -1,7 +1,10 @@
+use std::ops::{Deref, DerefMut, Index, IndexMut};
 use super::super::deflate::format::match_bits;
 
-const HASH_BITS: u32 = 15;
+const HASH_BITS: u32 = 16;
 const HASH_SIZE: usize = 1 << HASH_BITS;
+const HASH3_BITS: u32 = 15;
+const HASH3_SIZE: usize = 1 << HASH3_BITS;
 const WINDOW: usize = 1 << 15;
 const NONE: u32 = u32::MAX;
 const SLOT_MASK: usize = 0xffff;
@@ -13,21 +16,61 @@ pub(crate) struct Match {
 	pub(crate) saving: i32,
 }
 
+struct Table<T>(Vec<T>);
+
+impl<T> Table<T> {
+	fn new(data: Vec<T>) -> Self {
+		Self(data)
+	}
+}
+
+impl<T> Deref for Table<T> {
+	type Target = [T];
+	fn deref(&self) -> &[T] {
+		&self.0
+	}
+}
+
+impl<T> DerefMut for Table<T> {
+	fn deref_mut(&mut self) -> &mut [T] {
+		&mut self.0
+	}
+}
+
+// Indices are masked or shifted hashes; debug builds still check bounds.
+impl<T> Index<usize> for Table<T> {
+	type Output = T;
+	#[inline(always)]
+	fn index(&self, index: usize) -> &T {
+		debug_assert!(index < self.0.len());
+		unsafe { self.0.get_unchecked(index) }
+	}
+}
+
+impl<T> IndexMut<usize> for Table<T> {
+	#[inline(always)]
+	fn index_mut(&mut self, index: usize) -> &mut T {
+		debug_assert!(index < self.0.len());
+		unsafe { self.0.get_unchecked_mut(index) }
+	}
+}
+
 pub(crate) struct Matcher {
-	head: Vec<u32>,
-	links: Vec<u32>,
-	long: Vec<u32>,
-	recent3: Vec<[u32; 2]>,
+	head: Table<u32>,
+	links: Table<u32>,
+	long: Table<u32>,
+	recent3: Table<[u32; 2]>,
 }
 
-#[inline]
+// Call sites bound pos, so these unaligned loads stay inside x.
+#[inline(always)]
 fn word4(x: &[u8], pos: usize) -> u32 {
-	u32::from_le_bytes(x[pos..pos + 4].try_into().unwrap())
+	unsafe { x.as_ptr().add(pos).cast::<u32>().read_unaligned().to_le() }
 }
 
-#[inline]
+#[inline(always)]
 fn word8(x: &[u8], pos: usize) -> u64 {
-	u64::from_le_bytes(x[pos..pos + 8].try_into().unwrap())
+	unsafe { x.as_ptr().add(pos).cast::<u64>().read_unaligned().to_le() }
 }
 
 #[inline]
@@ -37,7 +80,7 @@ fn hash4(x: u32) -> usize {
 
 #[inline]
 fn hash3(x: u32) -> usize {
-	(x.wrapping_mul(0x1e35_a7bd) >> (32 - HASH_BITS)) as usize
+	(x.wrapping_mul(0x1e35_a7bd) >> (32 - HASH3_BITS)) as usize
 }
 
 #[inline]
@@ -45,25 +88,34 @@ fn hash8(x: u64) -> usize {
 	(x.wrapping_mul(0xcf1b_bcdc_b7a5_6463) >> (64 - HASH_BITS)) as usize
 }
 
-#[inline]
-fn probe(x: &[u8], cur: usize, prev: u32, seed: u32, best: &mut Match) {
-	let old = prev as usize;
-	if old >= cur || cur - old > WINDOW || word4(x, old) != seed {
+#[inline(always)]
+fn match_length(x: &[u8], cur: usize, old: usize, max_len: usize) -> usize {
+	let ptr = x.as_ptr();
+	let mut len = 4usize;
+	unsafe {
+		while len + 8 <= max_len {
+			let diff = ptr.add(cur + len).cast::<u64>().read_unaligned().to_le()
+				^ ptr.add(old + len).cast::<u64>().read_unaligned().to_le();
+			if diff != 0 {
+				return len + (diff.trailing_zeros() / 8) as usize;
+			}
+			len += 8;
+		}
+		while len < max_len && *ptr.add(cur + len) == *ptr.add(old + len) {
+			len += 1;
+		}
+	}
+	len
+}
+
+// Callers ensure `old < cur`, `cur - old <= WINDOW`, and `cur + 4 <= x.len()`.
+#[inline(always)]
+fn probe_at(x: &[u8], cur: usize, old: usize, seed: u32, best: &mut Match) {
+	if word4(x, old) != seed {
 		return;
 	}
 	let max_len = (x.len() - cur).min(258);
-	let mut len = 4usize;
-	while len + 8 <= max_len {
-		let diff = word8(x, cur + len) ^ word8(x, old + len);
-		if diff != 0 {
-			len += (diff.trailing_zeros() / 8) as usize;
-			break;
-		}
-		len += 8;
-	}
-	while len < max_len && x[cur + len] == x[old + len] {
-		len += 1;
-	}
+	let len = match_length(x, cur, old, max_len);
 	let distance = cur - old;
 	let saving = (len * 8) as i32 - match_bits(len, distance) as i32;
 	if saving > best.saving || (saving == best.saving && distance < best.dist as usize) {
@@ -71,7 +123,7 @@ fn probe(x: &[u8], cur: usize, prev: u32, seed: u32, best: &mut Match) {
 	}
 }
 
-#[inline]
+#[inline(always)]
 fn probe3(x: &[u8], cur: usize, prev: u32, seed3: u32, best: &mut Match) {
 	let old = prev as usize;
 	if old >= cur || cur - old > 64 || (word4(x, old) & 0x00ff_ffff) != seed3 {
@@ -87,10 +139,10 @@ fn probe3(x: &[u8], cur: usize, prev: u32, seed3: u32, best: &mut Match) {
 impl Matcher {
 	pub(crate) fn new() -> Self {
 		Self {
-			head: vec![NONE; HASH_SIZE],
-			links: vec![NONE; 1 << 16],
-			long: vec![NONE; HASH_SIZE],
-			recent3: vec![[NONE; 2]; HASH_SIZE],
+			head: Table::new(vec![NONE; HASH_SIZE]),
+			links: Table::new(vec![NONE; 1 << 16]),
+			long: Table::new(vec![NONE; HASH_SIZE]),
+			recent3: Table::new(vec![[NONE; 2]; HASH3_SIZE]),
 		}
 	}
 
@@ -110,7 +162,6 @@ impl Matcher {
 		let old3 = self.recent3[h3];
 		self.recent3[h3] = [pos as u32, old3[0]];
 	}
-
 
 	pub(crate) fn search(
 		&mut self,
@@ -147,15 +198,18 @@ impl Matcher {
 			if old >= pos || pos - old > WINDOW {
 				break;
 			}
-			probe(x, pos, node, seed, &mut best);
+			probe_at(x, pos, old, seed, &mut best);
 			walked += 1;
 			if best.len >= nice {
 				break;
 			}
 			node = self.links[old & SLOT_MASK];
 		}
-		if best.len < 24 && long_old != old_recent {
-			probe(x, pos, long_old, seed, &mut best);
+		if best.len < 258 && long_old != old_recent {
+			let old = long_old as usize;
+			if old < pos && pos - old <= WINDOW {
+				probe_at(x, pos, old, seed, &mut best);
+			}
 		}
 		if best.saving < 8 {
 			let seed3 = seed & 0x00ff_ffff;
@@ -184,15 +238,18 @@ impl Matcher {
 			if old >= pos || pos - old > WINDOW {
 				break;
 			}
-			probe(x, pos, node, seed, &mut best);
+			probe_at(x, pos, old, seed, &mut best);
 			walked += 1;
 			if best.len >= nice {
 				break;
 			}
 			node = self.links[old & SLOT_MASK];
 		}
-		if best.len < 24 && pos + 8 <= x.len() {
-			probe(x, pos, self.long[hash8(word8(x, pos))], seed, &mut best);
+		if best.len < 258 && pos + 8 <= x.len() {
+			let old = self.long[hash8(word8(x, pos))] as usize;
+			if old < pos && pos - old <= WINDOW {
+				probe_at(x, pos, old, seed, &mut best);
+			}
 		}
 		if best.saving < 8 {
 			let seed3 = seed & 0x00ff_ffff;
@@ -214,7 +271,10 @@ impl Matcher {
 		let old3 = self.recent3[h3];
 		self.recent3[h3] = [pos as u32, old3[0]];
 		let mut best = Match::default();
-		probe(x, pos, prev, seed, &mut best);
+		let old = prev as usize;
+		if old < pos && pos - old <= WINDOW {
+			probe_at(x, pos, old, seed, &mut best);
+		}
 		best
 	}
 }
