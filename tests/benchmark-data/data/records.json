@@ -1,0 +1,26 @@
+{
+  "generated": "2026-12-25T12:00:00+05:30",
+  "schema": "benchmark.records.v1",
+  "records": [
+    {"id": 1001, "key": "north-001", "region": "north", "amount": 12840, "status": "complete", "tags": ["archive", "batch", "priority"]},
+    {"id": 1002, "key": "south-002", "region": "south", "amount": 9420, "status": "complete", "tags": ["archive", "verified"]},
+    {"id": 1003, "key": "east-003", "region": "east", "amount": 23110, "status": "pending", "tags": ["batch", "review"]},
+    {"id": 1004, "key": "west-004", "region": "west", "amount": 17650, "status": "complete", "tags": ["archive", "priority"]},
+    {"id": 1005, "key": "north-005", "region": "north", "amount": 4120, "status": "failed", "tags": ["review", "retry"]},
+    {"id": 1006, "key": "south-006", "region": "south", "amount": 18990, "status": "complete", "tags": ["batch", "verified"]},
+    {"id": 1007, "key": "east-007", "region": "east", "amount": 7650, "status": "complete", "tags": ["archive"]},
+    {"id": 1008, "key": "west-008", "region": "west", "amount": 30540, "status": "pending", "tags": ["priority", "review"]},
+    {"id": 1009, "key": "north-009", "region": "north", "amount": 15870, "status": "complete", "tags": ["archive", "batch"]},
+    {"id": 1010, "key": "south-010", "region": "south", "amount": 6210, "status": "complete", "tags": ["verified"]},
+    {"id": 1011, "key": "east-011", "region": "east", "amount": 22480, "status": "complete", "tags": ["archive", "priority"]},
+    {"id": 1012, "key": "west-012", "region": "west", "amount": 11430, "status": "pending", "tags": ["batch", "review"]},
+    {"id": 1013, "key": "north-013", "region": "north", "amount": 27600, "status": "complete", "tags": ["archive", "verified"]},
+    {"id": 1014, "key": "south-014", "region": "south", "amount": 8930, "status": "failed", "tags": ["retry"]},
+    {"id": 1015, "key": "east-015", "region": "east", "amount": 14320, "status": "complete", "tags": ["archive", "batch"]},
+    {"id": 1016, "key": "west-016", "region": "west", "amount": 19870, "status": "complete", "tags": ["priority"]},
+    {"id": 1017, "key": "north-017", "region": "north", "amount": 7340, "status": "pending", "tags": ["review", "verified"]},
+    {"id": 1018, "key": "south-018", "region": "south", "amount": 25150, "status": "complete", "tags": ["archive"]},
+    {"id": 1019, "key": "east-019", "region": "east", "amount": 16880, "status": "complete", "tags": ["batch", "priority"]},
+    {"id": 1020, "key": "west-020", "region": "west", "amount": 5320, "status": "complete", "tags": ["archive", "verified"]}
+  ]
+}

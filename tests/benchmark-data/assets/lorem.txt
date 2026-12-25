@@ -1,0 +1,67 @@
+Archive preparation is mostly ordinary engineering work. Files are read in bounded
+chunks, checksums are accumulated in order, and each compressed member is written
+with a local header before the central directory is finalized. A good archive
+tool keeps memory use predictable, produces deterministic member order, and
+reports failures without leaving a misleading partial result behind.
+
+When a directory is included recursively, the tool records the directory entry
+itself and then visits children in a stable sorted order. Empty directories
+therefore survive a round trip instead of disappearing because no file mentioned
+them. Long paths and nested directories are common in source trees, build output,
+documentation bundles, and log exports, so they deserve a place in both tests and
+benchmarks.
+
+Compression benchmarks should use a mixture of inputs. Source code contains
+identifiers, punctuation, and repeated syntax. Markdown and prose contain natural
+language words with uneven repetition. Structured JSON and CSV files repeat keys
+and separators while gradually changing values. Logs repeat timestamps, status
+levels, and event names. Binary resources contain short patterns and longer
+stretches that may be nearly incompressible. A corpus containing only one kind of
+data can make one compressor look excellent while hiding weaknesses elsewhere.
+
+Speed and size must be reported together. It is easy to claim a faster compressor
+by choosing a lower search effort that inflates the archive, just as it is easy to
+shrink an archive by spending much more time searching for distant matches. A
+useful comparison runs every tool at a documented compression level, measures the
+complete archive creation time, and reports the final archive size including ZIP
+headers and central directory records. Median timings over several runs avoid
+letting a single scheduling hiccup decide the result.
+
+The container format adds overhead that should not be ignored. Each member needs
+a local header, its compressed payload, and a central directory record. Extra
+fields may carry ZIP64 sizes or application-specific metadata. Directory entries
+also take space. For a folder with many tiny files, that metadata can matter just
+as much as the DEFLATE stream. For a few large files, the compressed payloads
+dominate instead. That is why a benchmark that measures a complete archive tree
+is more informative than timing a single in-memory buffer.
+
+Parallel compression divides input into independent chunks or members and uses a
+worker pool to encode them concurrently. Determinism requires results to be
+placed back into their original order regardless of which worker finishes first.
+Bounded buffering keeps the largest in-flight set finite, so a huge file does not
+multiply memory use by the number of workers. The worker count changes elapsed
+time, but the final member order, checksums, and archive bytes should remain the
+same for every supported thread count.
+
+Extraction has its own safety requirements. Member names must be normalized into
+safe relative paths, parent traversal must be rejected, and existing symlinks at
+the destination must not be followed. Each file should be checked against its
+declared size and CRC before replacing an existing destination. Testing these
+properties across platforms catches differences in path separators, drive
+prefixes, permissions, and temporary directory layout.
+
+A reproducible benchmark fixture should be small enough to keep in the repository
+but varied enough to exercise real code paths. It should contain multiple folders,
+including nested folders and an empty directory, and files with different content
+shapes. The report should list the fixture tree and its byte counts so readers know
+exactly what was measured. It should also state the command used to rerun the test,
+the tool versions, the compression level, the worker settings, and the sample
+count. With those details in one Markdown file, comparisons remain understandable
+after code changes and across machines.
+
+Finally, compare against more than one peer. Info-ZIP is a familiar single-threaded
+ZIP utility. 7-Zip offers its own ZIP implementation and default worker behavior.
+The zlib-rs backend through flate2 provides a Rust-native reference DEFLATE engine.
+Measuring ffzip-rs alongside all three shows both container overhead and engine
+speed. The goal is not to win every row on every corpus, but to make tradeoffs
+visible and to spot regressions quickly when the matcher or DEFLATE encoder changes.

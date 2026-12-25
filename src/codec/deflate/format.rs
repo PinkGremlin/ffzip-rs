@@ -53,21 +53,46 @@ const fn saving_base_table() -> [i16; 259] {
 
 const SAVING_BASE: [i16; 259] = saving_base_table();
 
+const fn dist_extra_table() -> [u8; (1 << 15) + 1] {
+	let mut table = [0u8; (1 << 15) + 1];
+	let mut dist = 5usize;
+	while dist < table.len() {
+		table[dist] = (dist - 1).ilog2() as u8 - 1;
+		dist += 1;
+	}
+	table
+}
+
+const DIST_EXTRA: [u8; (1 << 15) + 1] = dist_extra_table();
+
 #[inline]
 pub(crate) fn match_saving(len: usize, dist: usize) -> i32 {
-	let dist_extra = if dist <= 4 { 0 } else { (dist - 1).ilog2() as i32 - 1 };
-	SAVING_BASE[len] as i32 - dist_extra
+	SAVING_BASE[len] as i32 - DIST_EXTRA[dist] as i32
 }
+
+const fn dist_info_table() -> [u32; (1 << 15) + 1] {
+	let mut table = [0u32; (1 << 15) + 1];
+	let mut dist = 1usize;
+	while dist < table.len() {
+		let d = dist as u32 - 1;
+		let (symbol, extra, extra_bits) = if d < 4 {
+			(d, 0, 0)
+		} else {
+			let bit = 31 - d.leading_zeros();
+			let symbol = bit * 2 + ((d >> (bit - 1)) & 1);
+			let extra_bits = bit - 1;
+			(symbol, d & ((1u32 << extra_bits) - 1), extra_bits)
+		};
+		table[dist] = symbol | (extra << 8) | (extra_bits << 24);
+		dist += 1;
+	}
+	table
+}
+
+const DIST_INFO: [u32; (1 << 15) + 1] = dist_info_table();
 
 #[inline]
 pub(crate) fn dist_info(dist: u16) -> (u8, u16, u8) {
-	let d = dist as u32 - 1;
-	if d < 4 {
-		return (d as u8, 0, 0);
-	}
-	let bit = 31 - d.leading_zeros();
-	let symbol = (bit * 2 + ((d >> (bit - 1)) & 1)) as u8;
-	let extra_bits = (bit - 1) as u8;
-	let extra = d & ((1u32 << extra_bits) - 1);
-	(symbol, extra as u16, extra_bits)
+	let v = DIST_INFO[dist as usize];
+	(v as u8, (v >> 8) as u16, (v >> 24) as u8)
 }

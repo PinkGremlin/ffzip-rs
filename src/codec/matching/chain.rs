@@ -8,6 +8,9 @@ const HASH3_SIZE: usize = 1 << HASH3_BITS;
 const WINDOW: usize = 1 << 15;
 const NONE: u32 = u32::MAX;
 const SLOT_MASK: usize = 0xffff;
+const GEN_SHIFT: u32 = 20;
+const POS_MASK: u32 = (1 << 20) - 1;
+const GEN_LIMIT: u32 = 1 << 12;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Match {
@@ -60,6 +63,7 @@ pub(crate) struct Matcher {
 	links: Table<u32>,
 	long: Table<u32>,
 	recent3: Table<[u32; 2]>,
+	generation: u32,
 }
 
 // Call sites bound pos, so these unaligned loads stay inside x.
@@ -168,17 +172,33 @@ fn probe3(x: &[u8], cur: usize, prev: u32, seed3: u32, best: &mut Match) -> bool
 impl Matcher {
 	pub(crate) fn new() -> Self {
 		Self {
-			head: Table::new(vec![NONE; HASH_SIZE]),
-			links: Table::new(vec![NONE; 1 << 16]),
-			long: Table::new(vec![NONE; HASH_SIZE]),
-			recent3: Table::new(vec![[NONE; 2]; HASH3_SIZE]),
+			head: Table::new(vec![0; HASH_SIZE]),
+			links: Table::new(vec![0; 1 << 16]),
+			long: Table::new(vec![0; HASH_SIZE]),
+			recent3: Table::new(vec![[0; 2]; HASH3_SIZE]),
+			generation: 0,
 		}
 	}
 
 	pub(crate) fn reset(&mut self) {
-		self.head.fill(NONE);
-		self.long.fill(NONE);
-		self.recent3.fill([NONE; 2]);
+		self.generation += 1;
+		if self.generation >= GEN_LIMIT {
+			self.head.fill(0);
+			self.long.fill(0);
+			self.recent3.fill([0; 2]);
+			self.generation = 1;
+		}
+	}
+
+	#[inline(always)]
+	fn pack(&self, pos: usize) -> u32 {
+		(self.generation << GEN_SHIFT) | pos as u32
+	}
+
+	#[inline(always)]
+	fn unpack(&self, value: u32) -> u32 {
+		let mask = 0u32.wrapping_sub(u32::from(value >> GEN_SHIFT == self.generation));
+		(value & POS_MASK) | !mask
 	}
 
 	#[inline]
@@ -186,10 +206,10 @@ impl Matcher {
 		let seed = word4(x, pos);
 		let key = hash4(seed);
 		self.links[pos & SLOT_MASK] = self.head[key];
-		self.head[key] = pos as u32;
+		self.head[key] = self.pack(pos);
 		let h3 = hash3(seed & 0x00ff_ffff);
 		let old3 = self.recent3[h3];
-		self.recent3[h3] = [pos as u32, old3[0]];
+		self.recent3[h3] = [self.pack(pos), old3[0]];
 	}
 
 	pub(crate) fn search(
@@ -201,21 +221,21 @@ impl Matcher {
 	) -> Match {
 		let seed = word4(x, pos);
 		let key = hash4(seed);
-		let old_recent = self.head[key];
-		self.links[pos & SLOT_MASK] = old_recent;
-		self.head[key] = pos as u32;
+		let old_recent = self.unpack(self.head[key]);
+		self.links[pos & SLOT_MASK] = self.head[key];
+		self.head[key] = self.pack(pos);
 		let h3 = hash3(seed & 0x00ff_ffff);
 		let old3 = self.recent3[h3];
-		self.recent3[h3] = [pos as u32, old3[0]];
+		self.recent3[h3] = [self.pack(pos), old3[0]];
 		let mut long_old = NONE;
 		if pos + 8 <= x.len()
 			&& (old_recent as usize) < pos
 			&& pos - old_recent as usize <= WINDOW
 			&& word4(x, old_recent as usize) == seed
 		{
-			let slot = &mut self.long[hash8(word8(x, pos))];
-			long_old = *slot;
-			*slot = pos as u32;
+			let h8 = hash8(word8(x, pos));
+			long_old = self.unpack(self.long[h8]);
+			self.long[h8] = self.pack(pos);
 		}
 
 		let mut best = Match::default();
@@ -233,7 +253,7 @@ impl Matcher {
 			if best.len >= nice {
 				break;
 			}
-			node = self.links[old & SLOT_MASK];
+			node = self.unpack(self.links[old & SLOT_MASK]);
 		}
 		if best.len < 258 && long_old != old_recent {
 			let old = long_old as usize;
@@ -243,8 +263,8 @@ impl Matcher {
 		}
 		if best.saving < 8 {
 			let seed3 = seed & 0x00ff_ffff;
-			if !probe3(x, pos, old3[0], seed3, &mut best) {
-				probe3(x, pos, old3[1], seed3, &mut best);
+			if !probe3(x, pos, self.unpack(old3[0]), seed3, &mut best) {
+				probe3(x, pos, self.unpack(old3[1]), seed3, &mut best);
 			}
 		}
 		best
@@ -262,7 +282,7 @@ impl Matcher {
 		}
 		let seed = word4(x, pos);
 		let mut best = Match::default();
-		let mut node = self.head[hash4(seed)];
+		let mut node = self.unpack(self.head[hash4(seed)]);
 		let mut walked = 0;
 		while node != NONE && walked < depth {
 			let old = node as usize;
@@ -276,10 +296,10 @@ impl Matcher {
 			if best.len >= nice {
 				break;
 			}
-			node = self.links[old & SLOT_MASK];
+			node = self.unpack(self.links[old & SLOT_MASK]);
 		}
 		if best.len < 258 && pos + 8 <= x.len() {
-			let old = self.long[hash8(word8(x, pos))] as usize;
+			let old = self.unpack(self.long[hash8(word8(x, pos))]) as usize;
 			if old < pos && pos - old <= WINDOW {
 				probe_at(x, pos, old, seed, &mut best);
 			}
@@ -287,8 +307,8 @@ impl Matcher {
 		if best.saving < 8 {
 			let seed3 = seed & 0x00ff_ffff;
 			let slots = self.recent3[hash3(seed3)];
-			if !probe3(x, pos, slots[0], seed3, &mut best) {
-				probe3(x, pos, slots[1], seed3, &mut best);
+			if !probe3(x, pos, self.unpack(slots[0]), seed3, &mut best) {
+				probe3(x, pos, self.unpack(slots[1]), seed3, &mut best);
 			}
 		}
 		best
@@ -298,12 +318,12 @@ impl Matcher {
 	pub(crate) fn skip_probe(&mut self, x: &[u8], pos: usize) -> Match {
 		let seed = word4(x, pos);
 		let key = hash4(seed);
-		let prev = self.head[key];
-		self.links[pos & SLOT_MASK] = prev;
-		self.head[key] = pos as u32;
+		let prev = self.unpack(self.head[key]);
+		self.links[pos & SLOT_MASK] = self.head[key];
+		self.head[key] = self.pack(pos);
 		let h3 = hash3(seed & 0x00ff_ffff);
 		let old3 = self.recent3[h3];
-		self.recent3[h3] = [pos as u32, old3[0]];
+		self.recent3[h3] = [self.pack(pos), old3[0]];
 		let old = prev as usize;
 		if old < pos && pos - old <= WINDOW {
 			probe_skip(x, pos, old, seed)

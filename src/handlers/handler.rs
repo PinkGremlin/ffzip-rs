@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use crc32fast::Hasher;
 use flate2::{Decompress, FlushDecompress, Status};
 
+use crate::codec::Encoder;
+
 use super::archive::{
 	chunk_table_valid, finish_archive, make_local_header, parse_extra, DirectoryReader,
 };
@@ -14,8 +16,133 @@ use super::common::{
 };
 use super::workers::{Job, ReorderBuffer, WorkerPool};
 
+const SERIAL_SMALL_RUN: u64 = 256 * 1024;
+const PARALLEL_INPUT_LIMIT: u64 = 32 * 1024 * 1024;
+const PARALLEL_MAX_WORKERS: usize = 32;
+
+struct SmallResult {
+	name: String,
+	size: u64,
+	crc: u32,
+	method: u16,
+	payload: Vec<u8>,
+}
+
+fn compress_small_parallel(
+	inputs: &[Input],
+	file_indices: &[(usize, u64)],
+	out: &mut File,
+	entries: &mut Vec<Entry>,
+	nthreads: usize,
+	level: u32,
+) -> Res<()> {
+	let count = file_indices.len();
+	let workers = nthreads.min(count).min(PARALLEL_MAX_WORKERS).max(1);
+	let mut slots: Vec<Option<SmallResult>> = Vec::with_capacity(count);
+	slots.resize_with(count, || None);
+	std::thread::scope(|scope| {
+		let mut handles = Vec::with_capacity(workers);
+		for w in 0..workers {
+			handles.push(scope.spawn(move || -> Res<Vec<(usize, SmallResult)>> {
+				let mut encoder = Encoder::new();
+				let mut input = Vec::new();
+				let mut out = Vec::with_capacity(count / workers + 1);
+				let mut k = w;
+				while k < count {
+					let (input_idx, expected) = file_indices[k];
+					let Input::File(path) = &inputs[input_idx] else {
+						unreachable!();
+					};
+					let mut file = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
+					let size = file_size(&mut file)?;
+					if size > CHUNK as u64 || (size == 0 && expected != 0) {
+						return Err("small batch size changed".to_string());
+					}
+					let name = normalize_arcname(path)?;
+					if size == 0 {
+						out.push((k, SmallResult { name, size, crc: 0, method: 0, payload: Vec::new() }));
+						k += workers;
+						continue;
+					}
+					input.clear();
+					input.resize(size as usize, 0);
+					file.read_exact(&mut input)
+						.map_err(|e| format!("read {}: {}", path, e))?;
+					let crc = crc32fast::hash(&input);
+					let encoded = encoder.encode(&input, true, level);
+					let (method, payload) = if encoded.len() as u64 >= size {
+						(0u16, input.clone())
+					} else {
+						(8u16, encoded)
+					};
+					out.push((k, SmallResult { name, size, crc, method, payload }));
+					k += workers;
+				}
+				Ok(out)
+			}));
+		}
+		for h in handles {
+			let res = h.join().map_err(|_| "compression worker panicked".to_string())??;
+			for (k, r) in res {
+				slots[k] = Some(r);
+			}
+		}
+		Ok::<(), String>(())
+	})?;
+	let mut local_off = out.stream_position().map_err(|e| format!("seek: {}", e))?;
+	let mut packet = Vec::new();
+	let mut results = slots.into_iter().map(|r| r.unwrap());
+	for input in inputs {
+		match input {
+			Input::Dir(arc) => {
+				let h = make_local_header(arc, 0, 0, 0, 0, false, false, 0, &[])?;
+				write_all(out, &h)?;
+				entries.push(Entry {
+					name: arc.clone(),
+					local_off,
+					comp_size: 0,
+					uncomp_size: 0,
+					crc: 0,
+					method: 0,
+					zip64_local: false,
+				});
+				local_off += h.len() as u64;
+			}
+			Input::File(..) => {
+				let r = results.next().unwrap();
+				let comp_size = r.payload.len() as u64;
+				let h = make_local_header(&r.name, r.method, r.crc, comp_size, r.size, false, false, 0, &[])?;
+				packet.clear();
+				packet.extend_from_slice(&h);
+				packet.extend_from_slice(&r.payload);
+				write_all(out, &packet)?;
+				entries.push(Entry {
+					name: r.name,
+					local_off,
+					comp_size,
+					uncomp_size: r.size,
+					crc: r.crc,
+					method: r.method,
+					zip64_local: false,
+				});
+				local_off += h.len() as u64 + comp_size;
+			}
+		}
+	}
+	finish_archive(out, entries)?;
+	Ok(())
+}
+
 fn normalize_arcname(name: &str) -> Res<String> {
 	let path = Path::new(name);
+	if !name.is_empty()
+		&& !name.as_bytes().contains(&b'\\')
+		&& !name.starts_with('/')
+		&& !name.starts_with("./")
+		&& !name.split('/').any(|part| part == "..")
+	{
+		return Ok(name.to_string());
+	}
 	let mut parts = path.components();
 	let name = if matches!(parts.next(), Some(Component::Prefix(_))) && path.is_absolute() {
 		parts.as_path().to_str().unwrap_or(name)
@@ -279,9 +406,60 @@ fn compress_entry(
 	Ok(())
 }
 
+fn compress_small_serial(
+	encoder: &mut Encoder,
+	files: &[Input],
+	mut out: &mut File,
+	entries: &mut Vec<Entry>,
+	level: u32,
+	mut input: &mut Vec<u8>,
+	packet: &mut Vec<u8>,
+) -> Res<()> {
+	let mut local_off = out.stream_position().map_err(|e| format!("seek: {}", e))?;
+	for item in files {
+		let Input::File(path) = item else {
+			unreachable!();
+		};
+		let mut file = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
+		let size = file_size(&mut file)?;
+		if size == 0 || size > CHUNK as u64 {
+			return Err("small batch size changed".to_string());
+		}
+		input.clear();
+		input.resize(size as usize, 0);
+		file.read_exact(&mut input)
+			.map_err(|e| format!("read {}: {}", path, e))?;
+		let crc = crc32fast::hash(&input);
+		let encoded = encoder.encode(&input, true, level);
+		let (method, payload) = if encoded.len() as u64 >= size {
+			(0u16, input.as_slice())
+		} else {
+			(8u16, encoded.as_slice())
+		};
+		let comp_size = payload.len() as u64;
+		let name = normalize_arcname(path)?;
+		let h = make_local_header(&name, method, crc, comp_size, size, false, false, 0, &[])?;
+		packet.clear();
+		packet.extend_from_slice(&h);
+		packet.extend_from_slice(payload);
+		write_all(&mut out, packet)?;
+		entries.push(Entry {
+			name,
+			local_off,
+			comp_size,
+			uncomp_size: size,
+			crc,
+			method,
+			zip64_local: false,
+		});
+		local_off += h.len() as u64 + comp_size;
+	}
+	Ok(())
+}
+
 fn compress_small_run(
 	pool: &WorkerPool,
-	files: &[String],
+	files: &[Input],
 	out: &mut File,
 	entries: &mut Vec<Entry>,
 ) -> Res<()> {
@@ -295,7 +473,9 @@ fn compress_small_run(
 	let mut pending = ReorderBuffer::new(pool.max_inflight);
 	while next_out < count {
 		while next_in < count && next_in - next_out < pool.max_inflight {
-			let path = &files[next_in];
+			let Input::File(path) = &files[next_in] else {
+				unreachable!();
+			};
 			let mut input = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
 			let size = file_size(&mut input)?;
 			if size == 0 || size > CHUNK as u64 {
@@ -320,7 +500,9 @@ fn compress_small_run(
 		}
 		pending.put(res);
 		while let Some(r) = pending.take(next_out as u32) {
-			let path = &files[next_out];
+			let Input::File(path) = &files[next_out] else {
+				unreachable!();
+			};
 			let size = sizes[next_out];
 			let name = normalize_arcname(path)?;
 			let (method, payload) = if r.output.len() as u64 >= size {
@@ -793,6 +975,10 @@ fn collect_path(path: &str, out: &mut Vec<Input>) -> Res<()> {
 	if !meta.is_dir() {
 		return Err(format!("not a regular file or directory: {}", path));
 	}
+	collect_dir(path, out)
+}
+
+fn collect_dir(path: &str, out: &mut Vec<Input>) -> Res<()> {
 	if path != "." && path != "./" {
 		let mut arc = normalize_arcname(path)?;
 		if !arc.ends_with('/') {
@@ -808,11 +994,21 @@ fn collect_path(path: &str, out: &mut Vec<Input>) -> Res<()> {
 			.to_str()
 			.ok_or_else(|| format!("path is not UTF-8: {}", child.display()))?
 			.to_string();
-		children.push(child);
+		let kind = entry.file_type().map_err(|e| format!("stat {}: {}", child, e))?;
+		children.push((child, kind));
 	}
-	children.sort();
-	for child in children {
-		collect_path(&child, out)?;
+	children.sort_by(|a, b| a.0.cmp(&b.0));
+	for (child, kind) in children {
+		if kind.is_symlink() {
+			return Err(format!("refusing symlink: {}", child));
+		}
+		if kind.is_dir() {
+			collect_dir(&child, out)?;
+		} else if kind.is_file() {
+			out.push(Input::File(child));
+		} else {
+			return Err(format!("not a regular file or directory: {}", child));
+		}
 	}
 	Ok(())
 }
@@ -861,7 +1057,33 @@ pub fn handle_compress(archive: &str, files: &[String], nthreads: usize, level: 
 		}
 		return finish_archive(&mut out, &entries);
 	}
-	let pool = WorkerPool::new(nthreads, level);
+	if level > 0 && nthreads > 1 {
+		let mut file_indices = Vec::new();
+		let mut total = 0u64;
+		let mut all_small = true;
+		for (idx, input) in inputs.iter().enumerate() {
+			if let Input::File(path) = input {
+				let sz = fs::metadata(path)
+					.map_err(|e| format!("stat {}: {}", path, e))?
+					.len();
+				if sz > CHUNK as u64 || total + sz > PARALLEL_INPUT_LIMIT {
+					all_small = false;
+					break;
+				}
+				total += sz;
+				file_indices.push((idx, sz));
+			}
+		}
+		if all_small && file_indices.len() > 1 {
+			return compress_small_parallel(
+				&inputs, &file_indices, &mut out, &mut entries, nthreads, level,
+			);
+		}
+	}
+	let mut pool: Option<WorkerPool> = None;
+	let mut small_encoder: Option<Encoder> = None;
+	let mut small_input = Vec::new();
+	let mut small_packet = Vec::new();
 	let mut i = 0usize;
 	while i < inputs.len() {
 		if let Input::Dir(arc) = &inputs[i] {
@@ -872,36 +1094,64 @@ pub fn handle_compress(archive: &str, files: &[String], nthreads: usize, level: 
 		let Input::File(path) = &inputs[i] else {
 			unreachable!();
 		};
-		let mut input = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
-		let size = file_size(&mut input)?;
+		let size = fs::metadata(path)
+			.map_err(|e| format!("stat {}: {}", path, e))?
+			.len();
+		if size == 0 {
+			File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
+			let name = normalize_arcname(path)?;
+			let local_off = out.stream_position().map_err(|e| format!("seek: {}", e))?;
+			let h = make_local_header(&name, 0, 0, 0, 0, false, false, 0, &[])?;
+			write_all(&mut out, &h)?;
+			entries.push(Entry {
+				name,
+				local_off,
+				comp_size: 0,
+				uncomp_size: 0,
+				crc: 0,
+				method: 0,
+				zip64_local: false,
+			});
+			i += 1;
+			continue;
+		}
 		if size > 0 && size <= CHUNK as u64 {
 			let start = i;
 			let mut end = i + 1;
+			let mut run_bytes = size;
 			while end < inputs.len() {
 				let Input::File(next_path) = &inputs[end] else {
 					break;
 				};
-				let mut f =
-					File::open(next_path).map_err(|e| format!("open {}: {}", next_path, e))?;
-				let sz = file_size(&mut f)?;
+				let sz = fs::metadata(next_path)
+					.map_err(|e| format!("stat {}: {}", next_path, e))?
+					.len();
 				if sz == 0 || sz > CHUNK as u64 {
 					break;
 				}
 				end += 1;
+				run_bytes += sz;
 			}
-			if end - start >= 2 {
-				let run: Vec<String> = inputs[start..end]
-					.iter()
-					.map(|input| match input {
-						Input::File(path) => path.clone(),
-						Input::Dir(_) => unreachable!(),
-					})
-					.collect();
-				compress_small_run(&pool, &run, &mut out, &mut entries)?;
+			if run_bytes <= SERIAL_SMALL_RUN || end - start >= 2 {
+				if run_bytes <= SERIAL_SMALL_RUN {
+					let encoder = small_encoder.get_or_insert_with(Encoder::new);
+					compress_small_serial(
+						encoder,
+						&inputs[start..end],
+						&mut out,
+						&mut entries,
+						level,
+						&mut small_input,
+						&mut small_packet,
+					)?;
+				} else {
+					compress_small_run(pool.get_or_insert_with(|| WorkerPool::new(nthreads, level)), &inputs[start..end], &mut out, &mut entries)?;
+				}
 				i = end;
 				continue;
 			}
 		}
+		let mut input = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
 		let mut entry = Entry {
 			name: String::new(),
 			local_off: 0,
@@ -911,7 +1161,7 @@ pub fn handle_compress(archive: &str, files: &[String], nthreads: usize, level: 
 			method: 0,
 			zip64_local: false,
 		};
-		compress_entry(&pool, &mut input, &mut out, path, &mut entry)?;
+		compress_entry(pool.get_or_insert_with(|| WorkerPool::new(nthreads, level)), &mut input, &mut out, path, &mut entry)?;
 		entries.push(entry);
 		i += 1;
 	}
