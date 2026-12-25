@@ -139,7 +139,7 @@ pub(crate) fn make_central_header(e: &Entry) -> Res<Vec<u8>> {
 	put16(&mut h, 0);
 	put16(&mut h, 0);
 	put16(&mut h, 0);
-	put32(&mut h, 0o100644u32 << 16);
+	put32(&mut h, if e.name.ends_with('/') { (0o040755u32 << 16) | 0x10 } else { 0o100644u32 << 16 });
 	put32(&mut h, if z_off { 0xFFFF_FFFF } else { e.local_off as u32 });
 	h.extend_from_slice(e.name.as_bytes());
 	if z64 {

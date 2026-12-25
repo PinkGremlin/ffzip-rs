@@ -645,6 +645,8 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 		parse_extra(&ex, &mut uncomp_size, &mut comp_size, &mut local_off, true);
 		cd_pos = next_cd;
 		if name.ends_with('/') {
+			let path = out_path(&root, &name)?;
+			ensure_dir(&root, &path)?;
 			continue;
 		}
 		if method != 0 && method != 8 {
@@ -767,28 +769,113 @@ fn store_entry(out: &mut File, path: &str, buf: &mut [u8]) -> Res<Entry> {
 	})
 }
 
+enum Input {
+	File(String),
+	Dir(String),
+}
+
+fn collect_path(path: &str, out: &mut Vec<Input>) -> Res<()> {
+	let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {}", path, e))?;
+	if meta.file_type().is_symlink() {
+		return Err(format!("refusing symlink: {}", path));
+	}
+	if meta.is_file() {
+		out.push(Input::File(path.to_string()));
+		return Ok(());
+	}
+	if !meta.is_dir() {
+		return Err(format!("not a regular file or directory: {}", path));
+	}
+	if path != "." && path != "./" {
+		let mut arc = normalize_arcname(path)?;
+		if !arc.ends_with('/') {
+			arc.push('/');
+		}
+		out.push(Input::Dir(arc));
+	}
+	let mut children = Vec::new();
+	for entry in fs::read_dir(path).map_err(|e| format!("read_dir {}: {}", path, e))? {
+		let entry = entry.map_err(|e| format!("read_dir {}: {}", path, e))?;
+		let child = entry.path();
+		let child = child
+			.to_str()
+			.ok_or_else(|| format!("path is not UTF-8: {}", child.display()))?
+			.to_string();
+		children.push(child);
+	}
+	children.sort();
+	for child in children {
+		collect_path(&child, out)?;
+	}
+	Ok(())
+}
+
+fn store_dir_entry(out: &mut File, arcname: &str) -> Res<Entry> {
+	let local_off = out.stream_position().map_err(|e| format!("seek: {}", e))?;
+	let h = make_local_header(arcname, 0, 0, 0, 0, false, false, 0, &[])?;
+	write_all(out, &h)?;
+	Ok(Entry {
+		name: arcname.to_string(),
+		local_off,
+		comp_size: 0,
+		uncomp_size: 0,
+		crc: 0,
+		method: 0,
+		zip64_local: false,
+	})
+}
+
 pub fn handle_compress(archive: &str, files: &[String], nthreads: usize, level: u32) -> Res<()> {
+	let mut inputs = Vec::new();
+	for path in files {
+		collect_path(path, &mut inputs)?;
+	}
+	if let Ok(archive_abs) = fs::canonicalize(archive) {
+		for input in &inputs {
+			if let Input::File(path) = input {
+				if fs::canonicalize(path).map(|p| p == archive_abs).unwrap_or(false) {
+					return Err(format!("archive would overwrite input: {}", path));
+				}
+			}
+		}
+	}
+	if inputs.is_empty() {
+		return Err("no input files".to_string());
+	}
 	let mut out = File::create(archive).map_err(|e| format!("create {}: {}", archive, e))?;
-	let mut entries = Vec::with_capacity(files.len());
+	let mut entries = Vec::with_capacity(inputs.len());
 	if level == 0 {
 		let mut buf = vec![0u8; COPY_BUF];
-		for path in files {
-			entries.push(store_entry(&mut out, path, &mut buf)?);
+		for input in &inputs {
+			match input {
+				Input::File(path) => entries.push(store_entry(&mut out, path, &mut buf)?),
+				Input::Dir(arc) => entries.push(store_dir_entry(&mut out, arc)?),
+			}
 		}
 		return finish_archive(&mut out, &entries);
 	}
 	let pool = WorkerPool::new(nthreads, level);
 	let mut i = 0usize;
-	while i < files.len() {
-		let mut input =
-			File::open(&files[i]).map_err(|e| format!("open {}: {}", files[i], e))?;
+	while i < inputs.len() {
+		if let Input::Dir(arc) = &inputs[i] {
+			entries.push(store_dir_entry(&mut out, arc)?);
+			i += 1;
+			continue;
+		}
+		let Input::File(path) = &inputs[i] else {
+			unreachable!();
+		};
+		let mut input = File::open(path).map_err(|e| format!("open {}: {}", path, e))?;
 		let size = file_size(&mut input)?;
 		if size > 0 && size <= CHUNK as u64 {
 			let start = i;
 			let mut end = i + 1;
-			while end < files.len() {
+			while end < inputs.len() {
+				let Input::File(next_path) = &inputs[end] else {
+					break;
+				};
 				let mut f =
-					File::open(&files[end]).map_err(|e| format!("open {}: {}", files[end], e))?;
+					File::open(next_path).map_err(|e| format!("open {}: {}", next_path, e))?;
 				let sz = file_size(&mut f)?;
 				if sz == 0 || sz > CHUNK as u64 {
 					break;
@@ -796,7 +883,14 @@ pub fn handle_compress(archive: &str, files: &[String], nthreads: usize, level: 
 				end += 1;
 			}
 			if end - start >= 2 {
-				compress_small_run(&pool, &files[start..end], &mut out, &mut entries)?;
+				let run: Vec<String> = inputs[start..end]
+					.iter()
+					.map(|input| match input {
+						Input::File(path) => path.clone(),
+						Input::Dir(_) => unreachable!(),
+					})
+					.collect();
+				compress_small_run(&pool, &run, &mut out, &mut entries)?;
 				i = end;
 				continue;
 			}
@@ -810,7 +904,7 @@ pub fn handle_compress(archive: &str, files: &[String], nthreads: usize, level: 
 			method: 0,
 			zip64_local: false,
 		};
-		compress_entry(&pool, &mut input, &mut out, &files[i], &mut entry)?;
+		compress_entry(&pool, &mut input, &mut out, path, &mut entry)?;
 		entries.push(entry);
 		i += 1;
 	}

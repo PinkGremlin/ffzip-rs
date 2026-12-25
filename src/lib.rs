@@ -40,9 +40,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Create a ZIP from files whose paths can be represented as UTF-8.
+/// Create a ZIP from files and directories whose paths can be represented as UTF-8.
 ///
-/// An existing archive at the destination is replaced.
+/// Directories are included recursively. An existing archive at the destination is replaced.
 pub fn compress(
 	archive: impl AsRef<Path>,
 	files: &[impl AsRef<Path>],
