@@ -1,6 +1,7 @@
 mod deflate;
 mod encoder;
 mod matching;
+mod strategies;
 
 pub(crate) use encoder::Encoder;
 
@@ -95,6 +96,27 @@ mod tests {
 		for input in [&b""[..], b"a", b"abc", b"abcd", b"hello world, hello world"] {
 			let encoded = encoder.encode(input, true, 9);
 			assert_eq!(decode(&encoded), input);
+		}
+	}
+
+	#[test]
+	fn general_encoder_handles_local_periodic_regions() {
+		let mut input = Vec::new();
+		for i in 0..8 {
+			input.resize(input.len() + 4096, [0u8, 0xff, 0x37][i % 3]);
+			for n in 0..4096 {
+				input.push(b"ABCD"[n % 4]);
+			}
+			let mut state = 0x1234_5678u32;
+			for _ in 0..1024 {
+				state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+				input.push((state >> 24) as u8);
+			}
+		}
+		let mut encoder = Encoder::new();
+		for level in [1, 6, 9] {
+			let encoded = encoder.encode(&input, true, level);
+			assert_eq!(decode(&encoded), input, "level {level}");
 		}
 	}
 }

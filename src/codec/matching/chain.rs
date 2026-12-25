@@ -190,6 +190,15 @@ impl Matcher {
 		}
 	}
 
+	pub(crate) fn reindex(&mut self, x: &[u8], from: usize, to: usize) {
+		let start = from.max(to.saturating_sub(WINDOW));
+		for i in start..to {
+			if i + 4 <= x.len() {
+				self.insert(x, i);
+			}
+		}
+	}
+
 	#[inline(always)]
 	fn pack(&self, pos: usize) -> u32 {
 		(self.generation << GEN_SHIFT) | pos as u32
