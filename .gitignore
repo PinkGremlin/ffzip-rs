@@ -2,3 +2,4 @@ test/
 target/
 __pycache__/
 .vscode/
+logs/
