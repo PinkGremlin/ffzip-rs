@@ -41,10 +41,22 @@ const fn length_cost_table() -> [u8; 259] {
 
 const LEN_COST: [u8; 259] = length_cost_table();
 
+const fn saving_base_table() -> [i16; 259] {
+	let mut table = [0i16; 259];
+	let mut len = 3usize;
+	while len <= MAX_MATCH {
+		table[len] = (len * 8) as i16 - LEN_COST[len] as i16 - 5;
+		len += 1;
+	}
+	table
+}
+
+const SAVING_BASE: [i16; 259] = saving_base_table();
+
 #[inline]
-pub(crate) fn match_bits(len: usize, dist: usize) -> usize {
-	let dist_extra = if dist <= 4 { 0 } else { (dist - 1).ilog2() as usize - 1 };
-	LEN_COST[len] as usize + 5 + dist_extra
+pub(crate) fn match_saving(len: usize, dist: usize) -> i32 {
+	let dist_extra = if dist <= 4 { 0 } else { (dist - 1).ilog2() as i32 - 1 };
+	SAVING_BASE[len] as i32 - dist_extra
 }
 
 #[inline]

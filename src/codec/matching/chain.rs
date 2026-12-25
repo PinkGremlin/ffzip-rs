@@ -1,5 +1,5 @@
 use std::ops::{Deref, DerefMut, Index, IndexMut};
-use super::super::deflate::format::match_bits;
+use super::super::deflate::format::match_saving;
 
 const HASH_BITS: u32 = 16;
 const HASH_SIZE: usize = 1 << HASH_BITS;
@@ -117,7 +117,7 @@ fn probe_at(x: &[u8], cur: usize, old: usize, seed: u32, best: &mut Match) {
 	let max_len = (x.len() - cur).min(258);
 	let len = match_length(x, cur, old, max_len);
 	let distance = cur - old;
-	let saving = (len * 8) as i32 - match_bits(len, distance) as i32;
+	let saving = match_saving(len, distance);
 	if saving > best.saving || (saving == best.saving && distance < best.dist as usize) {
 		*best = Match { len: len as u16, dist: distance as u16, saving };
 	}
@@ -125,7 +125,7 @@ fn probe_at(x: &[u8], cur: usize, old: usize, seed: u32, best: &mut Match) {
 
 // Chain nodes are ordered nearest-to-farthest, so later distances strictly increase.
 #[inline(always)]
-fn probe_chain_at(x: &[u8], cur: usize, old: usize, seed: u32, best: &mut Match) {
+fn probe_chain_at(x: &[u8], cur: usize, old: usize, distance: usize, seed: u32, best: &mut Match) {
 	if word4(x, old) != seed {
 		return;
 	}
@@ -134,8 +134,7 @@ fn probe_chain_at(x: &[u8], cur: usize, old: usize, seed: u32, best: &mut Match)
 	if len <= best.len as usize {
 		return;
 	}
-	let distance = cur - old;
-	let saving = (len * 8) as i32 - match_bits(len, distance) as i32;
+	let saving = match_saving(len, distance);
 	if saving > best.saving {
 		*best = Match { len: len as u16, dist: distance as u16, saving };
 	}
@@ -159,7 +158,7 @@ fn probe3(x: &[u8], cur: usize, prev: u32, seed3: u32, best: &mut Match) -> bool
 		return false;
 	}
 	let distance = cur - old;
-	let saving = 24 - match_bits(3, distance) as i32;
+	let saving = match_saving(3, distance);
 	if saving > best.saving || (saving == best.saving && distance < best.dist as usize) {
 		*best = Match { len: 3, dist: distance as u16, saving };
 	}
@@ -224,10 +223,12 @@ impl Matcher {
 		let mut walked = 0;
 		while node != NONE && walked < depth {
 			let old = node as usize;
-			if old >= pos || pos - old > WINDOW {
+			debug_assert!(old < pos);
+			let distance = pos - old;
+			if distance > WINDOW {
 				break;
 			}
-			probe_chain_at(x, pos, old, seed, &mut best);
+			probe_chain_at(x, pos, old, distance, seed, &mut best);
 			walked += 1;
 			if best.len >= nice {
 				break;
@@ -265,10 +266,12 @@ impl Matcher {
 		let mut walked = 0;
 		while node != NONE && walked < depth {
 			let old = node as usize;
-			if old >= pos || pos - old > WINDOW {
+			debug_assert!(old < pos);
+			let distance = pos - old;
+			if distance > WINDOW {
 				break;
 			}
-			probe_chain_at(x, pos, old, seed, &mut best);
+			probe_chain_at(x, pos, old, distance, seed, &mut best);
 			walked += 1;
 			if best.len >= nice {
 				break;
