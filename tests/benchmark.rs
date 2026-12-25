@@ -174,6 +174,28 @@ fn zip_version() -> Option<String> {
 		.find(|line| line.contains("Zip "))
 		.map(str::to_string)
 }
+fn lock_version(package: &str) -> Option<String> {
+	let lock = fs::read_to_string(
+		Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock"),
+	)
+	.ok()?;
+	for block in lock.split("[[package]]").skip(1) {
+		let mut name = None;
+		let mut version = None;
+		for line in block.lines().map(str::trim) {
+			if let Some(value) = line.strip_prefix("name = ") {
+				name = Some(value.trim_matches('"'));
+			} else if let Some(value) = line.strip_prefix("version = ") {
+				version = Some(value.trim_matches('"'));
+			}
+		}
+		if name == Some(package) {
+			return version.map(str::to_string);
+		}
+	}
+	None
+}
+
 
 fn put_u16(out: &mut impl Write, value: u16) -> io::Result<()> {
 	out.write_all(&value.to_le_bytes())
@@ -457,8 +479,8 @@ fn write_report(
 		base_entries.iter().map(|e| e.size).sum::<u64>() as f64 / 1024.0
 	));
 	report.push_str(&format!(
-		"Benchmark corpus: committed fixture tree plus two {:.0} MiB files each of text, mixed, and deterministic pseudo-random data staged in a temporary directory: {} files, {} directories, {} bytes ({:.1} MiB) uncompressed.\n\n",
-		LARGE_FILE_BYTES as f64 / (1024.0 * 1024.0),
+		"Benchmark corpus: committed fixture tree plus {} files at {:.0} MiB each for each of text, mixed, and deterministic pseudo-random data staged in a temporary directory: {} files, {} directories, {} bytes ({:.1} MiB) uncompressed.\n\n",
+		LARGE_VARIANTS, LARGE_FILE_BYTES as f64 / (1024.0 * 1024.0),
 		entries.iter().filter(|e| !e.is_dir).count(),
 		entries.iter().filter(|e| e.is_dir).count(),
 		uncompressed,
@@ -508,11 +530,11 @@ fn write_report(
 	}
 	report.push_str("\n## Notes\n\n");
 	report.push_str(&format!(
-		"- ffzip-rs was measured at 1 worker and at {threads} worker(s), with the worker count shown in the table.\n"
+		"- ffzip-rs was measured at worker counts shown in the table; parallel run requested {threads} worker(s).\n"
 	));
-	report.push_str("- 7z command: `7z a -tzip -mx=6 -bso0 -bsp0 <archive> benchmark-data`.\n");
-	report.push_str("- Info-ZIP command: `zip -q -r -6 <archive> benchmark-data`.\n");
-	report.push_str("- zlib-rs uses `flate2` 1.1.11 with its `zlib-rs` feature; archive output is verified by extracting it with ffzip-rs.\n");
+	report.push_str(&format!("- 7z command: `7z a -tzip -mx={LEVEL} -bso0 -bsp0 <archive> benchmark-data`.\n"));
+	report.push_str(&format!("- Info-ZIP command: `zip -q -r -{LEVEL} <archive> benchmark-data`.\n"));
+	report.push_str(&format!("- zlib-rs uses `flate2` {} with `zlib-rs` {}; archive output is verified by extracting it with ffzip-rs.\n", lock_version("flate2").unwrap_or_else(|| "unknown".to_string()), lock_version("zlib-rs").unwrap_or_else(|| "unknown".to_string())));
 	report.push_str("- Archive output from ffzip-rs and zlib-rs is round-trip checked against every fixture file; CLI archive output is validated by the tools themselves.\n");
 	if !missing.is_empty() {
 		report.push_str(&format!("- Skipped unavailable tools: {}.\n", missing.join(", ")));
@@ -620,7 +642,7 @@ fn benchmark_compression() {
 	samples.push(
 		measure(
 			"zlib-rs (flate2)",
-			"flate2 1.1.11",
+			&format!("flate2 {} (zlib-rs {})", lock_version("flate2").unwrap_or_else(|| "unknown".to_string()), lock_version("zlib-rs").unwrap_or_else(|| "unknown".to_string())),
 			"1",
 			&tmp.path().join("zlib-rs.zip"),
 			|archive| compress_zlib_rs(archive, &entries),
