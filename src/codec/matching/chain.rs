@@ -123,17 +123,47 @@ fn probe_at(x: &[u8], cur: usize, old: usize, seed: u32, best: &mut Match) {
 	}
 }
 
+// Chain nodes are ordered nearest-to-farthest, so later distances strictly increase.
 #[inline(always)]
-fn probe3(x: &[u8], cur: usize, prev: u32, seed3: u32, best: &mut Match) {
+fn probe_chain_at(x: &[u8], cur: usize, old: usize, seed: u32, best: &mut Match) {
+	if word4(x, old) != seed {
+		return;
+	}
+	let max_len = (x.len() - cur).min(258);
+	let len = match_length(x, cur, old, max_len);
+	if len <= best.len as usize {
+		return;
+	}
+	let distance = cur - old;
+	let saving = (len * 8) as i32 - match_bits(len, distance) as i32;
+	if saving > best.saving {
+		*best = Match { len: len as u16, dist: distance as u16, saving };
+	}
+}
+
+// Skip-path probe: the caller only uses len and dist, never the saving.
+#[inline(always)]
+fn probe_skip(x: &[u8], cur: usize, old: usize, seed: u32) -> Match {
+	if word4(x, old) != seed {
+		return Match::default();
+	}
+	let max_len = (x.len() - cur).min(258);
+	let len = match_length(x, cur, old, max_len);
+	Match { len: len as u16, dist: (cur - old) as u16, saving: 0 }
+}
+
+#[inline(always)]
+fn probe3(x: &[u8], cur: usize, prev: u32, seed3: u32, best: &mut Match) -> bool {
 	let old = prev as usize;
 	if old >= cur || cur - old > 64 || (word4(x, old) & 0x00ff_ffff) != seed3 {
-		return;
+		return false;
 	}
 	let distance = cur - old;
 	let saving = 24 - match_bits(3, distance) as i32;
 	if saving > best.saving || (saving == best.saving && distance < best.dist as usize) {
 		*best = Match { len: 3, dist: distance as u16, saving };
 	}
+	true
 }
 
 impl Matcher {
@@ -180,7 +210,6 @@ impl Matcher {
 		self.recent3[h3] = [pos as u32, old3[0]];
 		let mut long_old = NONE;
 		if pos + 8 <= x.len()
-			&& old_recent != NONE
 			&& (old_recent as usize) < pos
 			&& pos - old_recent as usize <= WINDOW
 			&& word4(x, old_recent as usize) == seed
@@ -198,7 +227,7 @@ impl Matcher {
 			if old >= pos || pos - old > WINDOW {
 				break;
 			}
-			probe_at(x, pos, old, seed, &mut best);
+			probe_chain_at(x, pos, old, seed, &mut best);
 			walked += 1;
 			if best.len >= nice {
 				break;
@@ -213,8 +242,9 @@ impl Matcher {
 		}
 		if best.saving < 8 {
 			let seed3 = seed & 0x00ff_ffff;
-			probe3(x, pos, old3[0], seed3, &mut best);
-			probe3(x, pos, old3[1], seed3, &mut best);
+			if !probe3(x, pos, old3[0], seed3, &mut best) {
+				probe3(x, pos, old3[1], seed3, &mut best);
+			}
 		}
 		best
 	}
@@ -238,7 +268,7 @@ impl Matcher {
 			if old >= pos || pos - old > WINDOW {
 				break;
 			}
-			probe_at(x, pos, old, seed, &mut best);
+			probe_chain_at(x, pos, old, seed, &mut best);
 			walked += 1;
 			if best.len >= nice {
 				break;
@@ -254,8 +284,9 @@ impl Matcher {
 		if best.saving < 8 {
 			let seed3 = seed & 0x00ff_ffff;
 			let slots = self.recent3[hash3(seed3)];
-			probe3(x, pos, slots[0], seed3, &mut best);
-			probe3(x, pos, slots[1], seed3, &mut best);
+			if !probe3(x, pos, slots[0], seed3, &mut best) {
+				probe3(x, pos, slots[1], seed3, &mut best);
+			}
 		}
 		best
 	}
@@ -270,11 +301,11 @@ impl Matcher {
 		let h3 = hash3(seed & 0x00ff_ffff);
 		let old3 = self.recent3[h3];
 		self.recent3[h3] = [pos as u32, old3[0]];
-		let mut best = Match::default();
 		let old = prev as usize;
 		if old < pos && pos - old <= WINDOW {
-			probe_at(x, pos, old, seed, &mut best);
+			probe_skip(x, pos, old, seed)
+		} else {
+			Match::default()
 		}
-		best
 	}
 }
