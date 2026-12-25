@@ -1,6 +1,6 @@
 # ffzip-rs compression benchmark
 
-Generated: Unix time 1798225476
+Generated: Unix time 1798231153
 
 Command: `cargo test --release --test benchmark -- --ignored --nocapture`
 
@@ -40,11 +40,11 @@ All archive sizes include ZIP headers and central-directory metadata. ffzip-rs u
 
 | Compressor | Version | Workers | Archive bytes | Ratio | Median ms | Min-max ms | MiB/s | Size vs best | Time vs fastest |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| ffzip-rs | 0.1.0 | 1 | 10250340 | 40.7% | 66.55 | 64.36-72.17 | 360.9 | +127907 B | 1.70x |
-| ffzip-rs | 0.1.0 | 16 | 10250340 | 40.7% | 39.22 | 35.37-47.05 | 612.5 | +127907 B | fastest |
-| 7z | 7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06 | auto | 10131306 | 40.2% | 516.42 | 499.19-558.17 | 46.5 | +8873 B | 13.17x |
-| zip | This is Zip 3.0 (July 5th 2008), by Info-ZIP. | 1 | 10122433 | 40.2% | 295.69 | 291.81-307.59 | 81.2 | best | 7.54x |
-| zlib-rs (flate2) | flate2 1.1.11 (zlib-rs 0.6.9) | 1 | 10366590 | 41.2% | 214.74 | 212.20-230.85 | 111.9 | +244157 B | 5.48x |
+| ffzip-rs | 0.1.0 | 1 | 10235872 | 40.6% | 72.17 | 64.36-78.76 | 332.8 | +113439 B | 1.68x |
+| ffzip-rs | 0.1.0 | 16 | 10235872 | 40.6% | 43.03 | 37.02-49.89 | 558.2 | +113439 B | fastest |
+| 7z | 7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06 | auto | 10131306 | 40.2% | 691.34 | 649.56-708.03 | 34.7 | +8873 B | 16.07x |
+| zip | This is Zip 3.0 (July 5th 2008), by Info-ZIP. | 1 | 10122433 | 40.2% | 311.70 | 300.17-355.07 | 77.1 | best | 7.24x |
+| zlib-rs (flate2) | flate2 1.1.11 (zlib-rs 0.6.9) | 1 | 10366590 | 41.2% | 206.40 | 205.27-206.97 | 116.4 | +244157 B | 4.80x |
 
 ## Notes
 

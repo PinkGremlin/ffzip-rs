@@ -1,5 +1,5 @@
 use super::super::matching::Matcher;
-use super::{MATCH_TAG, SKIP_AFTER};
+use super::{MATCH_TAG, MIN_STORE_RUN, SKIP_AFTER, stored_detect};
 
 pub(crate) struct Tuning {
 	pub(crate) depth: usize,
@@ -25,6 +25,7 @@ pub(crate) fn tuning(level: u32) -> Tuning {
 
 pub(crate) enum Step {
 	Continue,
+	Raw(usize, usize),
 	Stored,
 	Done,
 }
@@ -71,6 +72,21 @@ pub(crate) fn step(
 	tokens.push(input[*pos] as u32);
 	*misses += 1;
 	if *misses >= SKIP_AFTER {
+		let lit_start = *pos + 1 - *misses as usize;
+		if let Some(end) = stored_detect(input, lit_start) {
+			if end == input.len() && *matches == 0 {
+				return Step::Stored;
+			}
+			for &byte in &input[*pos + 1..end] {
+				tokens.push(byte as u32);
+			}
+			*pos = end;
+			*misses = 0;
+			if end - lit_start >= MIN_STORE_RUN {
+				return Step::Raw(lit_start, end);
+			}
+			return Step::Continue;
+		}
 		let start = *pos + 1;
 		let mut probe = *pos + 4;
 		let mut found = false;

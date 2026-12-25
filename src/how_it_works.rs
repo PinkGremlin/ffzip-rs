@@ -59,10 +59,16 @@
 //! good enough, lazy-lookahead depth, maximum lazy length, and maximum match
 //! length. The encoder probes the hash chain, the long candidate when it differs
 //! from the head, and up to two recent three-byte candidates. On a mismatch
-//! streak of 64 bytes it switches to a coarser skip probe that advances four
-//! bytes at a time; if no matches are found at all, the chunk is emitted as
-//! stored blocks. Inputs of at least 16 KiB that repeat with a period of 1 to 4
-//! bytes take a separate periodic encoder that builds one compact tree.
+//! streak of 64 bytes, content-driven strategy modules take over. A periodic
+//! strategy recognizes local runs that repeat with a period of 1 to 4 bytes
+//! for at least 256 bytes and emits seed literals plus match tokens. A stored
+//! strategy samples 256-byte windows for high byte diversity; runs of at least
+//! 1 KiB bypass match probing and become raw stored ranges, while shorter
+//! high-entropy runs still skip probing and stay literal. The mixed block
+//! encoder aligns stored blocks between planned coded runs and keeps the mixed
+//! stream only when its exact bit cost beats the all-coded baseline. Inputs of
+//! at least 16 KiB that repeat with a period of 1 to 4 bytes take a separate
+//! periodic encoder that builds one compact tree.
 //!
 //! # Exact-cost block planning
 //!

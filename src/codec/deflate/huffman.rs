@@ -3,6 +3,7 @@ use super::fast_lengths;
 use super::format::{BASE, DIST_CODES, END, LEN_INDEX, LIT_CODES, MAX_MATCH, ORDER, dist_info};
 
 const STORED_LIMIT: usize = 65535;
+const FIXED_RUN_TOKENS: usize = 8;
 const LEAF_TOKENS: usize = 32 * 1024;
 
 fn canonical(lens: &[u8], max_bits: usize, codes: &mut [u16]) {
@@ -164,8 +165,8 @@ fn build_tree(f: &Frequencies) -> Tree {
 	}
 	let mut lit_lengths = [0u8; LIT_CODES];
 	let mut dist_lengths = [0u8; DIST_CODES];
-	fast_lengths::into::<35>(&lit_freq, 15, &mut lit_lengths);
-	fast_lengths::into::<35>(&dist_freq, 15, &mut dist_lengths);
+	lengths(&lit_freq, 15, &mut lit_lengths);
+	lengths(&dist_freq, 15, &mut dist_lengths);
 	let nlit = lit_lengths.iter().rposition(|&len| len != 0).unwrap() + 1;
 	let ndist = dist_lengths.iter().rposition(|&len| len != 0).unwrap() + 1;
 	let mut combined = [0u8; LIT_CODES + DIST_CODES];
@@ -183,7 +184,7 @@ fn build_tree(f: &Frequencies) -> Tree {
 		cl_freq[dummy] = 1;
 	}
 	let mut cl_lengths = [0u8; 19];
-	fast_lengths::into::<35>(&cl_freq, 7, &mut cl_lengths);
+	lengths(&cl_freq, 7, &mut cl_lengths);
 	let hclen = ORDER
 		.iter()
 		.rposition(|&s| cl_lengths[s] != 0)
@@ -267,6 +268,10 @@ fn write_tokens(
 	lit_widths: &[u8; LIT_CODES], lit_codes: &[u16; LIT_CODES],
 	dist_widths: &[u8; DIST_CODES], dist_codes: &[u16; DIST_CODES],
 ) {
+	if tokens.len() <= 64 {
+		write_tokens_small(tokens, bits, lit_widths, lit_codes, dist_widths, dist_codes);
+		return;
+	}
 	let mut lengths = [(0u32, 0u8); MAX_MATCH + 1];
 	for len in 3..=MAX_MATCH {
 		let li = LEN_INDEX[len] as usize;
@@ -377,4 +382,283 @@ mod tests {
 		DeflateDecoder::new(&encoded[..]).read_to_end(&mut decoded).unwrap();
 		assert_eq!(decoded, input);
 	}
+}
+
+pub(crate) struct StoredRange {
+	pub(crate) token_start: usize,
+	pub(crate) token_end: usize,
+	pub(crate) start: usize,
+	pub(crate) end: usize,
+}
+
+enum Segment {
+	Coded { start: usize, end: usize },
+	Raw { start: usize, end: usize },
+}
+
+enum OutBlock<'a> {
+	Coded { data: &'a [u32], tree: Option<Tree> },
+	Stored { data: &'a [u8] },
+}
+
+fn write_block(data: &[u32], tree: Option<&Tree>, final_block: bool, bits: &mut Bits) {
+	if let Some(tree) = tree {
+		emit_tree(tree, data, final_block, bits);
+	} else {
+		bits.put(2 | u16::from(final_block), 3);
+		write_tokens(data, bits, &FIXED.0, &FIXED.1, &[5; DIST_CODES], &FIXED.2);
+	}
+}
+
+fn write_stored(data: &[u8], final_block: bool, bits: &mut Bits) {
+	debug_assert!(!data.is_empty() && data.len() <= STORED_LIMIT);
+	bits.put(u16::from(final_block), 3);
+	bits.align();
+	let len = data.len() as u16;
+	let mut header = [0u8; 4];
+	header[..2].copy_from_slice(&len.to_le_bytes());
+	header[2..].copy_from_slice(&(!len).to_le_bytes());
+	bits.put_raw(&header);
+	bits.put_raw(data);
+}
+
+fn finish_stream(mut bits: Bits, last: bool) -> Vec<u8> {
+	if !last {
+		bits.put(0, 3);
+	}
+	let mut out = bits.finish();
+	if !last {
+		out.extend_from_slice(&[0, 0, 0xff, 0xff]);
+	}
+	out
+}
+
+fn split_segments(tokens_len: usize, input_len: usize, ranges: &[StoredRange]) -> Vec<Segment> {
+	let mut out = Vec::new();
+	let mut coded_start = 0usize;
+	for range in ranges {
+		debug_assert!(range.token_start >= coded_start && range.token_end <= tokens_len);
+		if range.token_start > coded_start {
+			out.push(Segment::Coded { start: coded_start, end: range.token_start });
+		}
+		if let Some(Segment::Raw { end, .. }) = out.last_mut() {
+			*end = range.end;
+		} else {
+			out.push(Segment::Raw { start: range.start, end: range.end });
+		}
+		coded_start = range.token_end;
+	}
+	if coded_start < tokens_len {
+		out.push(Segment::Coded { start: coded_start, end: tokens_len });
+	}
+	debug_assert!(ranges.last().map_or(true, |range| range.end <= input_len));
+	out
+}
+
+pub(crate) fn encode_mixed(
+	input: &[u8],
+	tokens: &[u32],
+	ranges: &[StoredRange],
+	last: bool,
+) -> Vec<u8> {
+	let mut base_blocks = Vec::new();
+	let (_, base_cost) = plan(tokens, tokens.len(), &mut base_blocks);
+	let base_bytes = if last { base_cost.div_ceil(8) } else { (base_cost + 3).div_ceil(8) + 4 };
+
+	let segments = split_segments(tokens.len(), input.len(), ranges);
+	let mut mixed_blocks: Vec<OutBlock<'_>> = Vec::new();
+	let mut mixed_bits = 0usize;
+	for segment in &segments {
+		match *segment {
+			Segment::Coded { start, end } => {
+				let run = &tokens[start..end];
+				if run.len() <= FIXED_RUN_TOKENS {
+					mixed_bits += fixed_cost(run);
+					mixed_blocks.push(OutBlock::Coded { data: run, tree: None });
+					continue;
+				}
+				if run.len() <= LEAF_TOKENS {
+					let (tree, cost) = plan_leaf(run);
+					mixed_bits += cost;
+					mixed_blocks.push(OutBlock::Coded { data: run, tree });
+					continue;
+				}
+				let mut blocks = Vec::new();
+				let (_, cost) = plan(run, run.len(), &mut blocks);
+				mixed_bits += cost;
+				let mut block_start = 0usize;
+				for block in blocks {
+					mixed_blocks.push(OutBlock::Coded {
+						data: &run[block_start..block.end],
+						tree: block.tree,
+					});
+					block_start = block.end;
+				}
+			}
+			Segment::Raw { start, end } => {
+				let mut pos = start;
+				while pos < end {
+					let n = (end - pos).min(STORED_LIMIT);
+					let offset = mixed_bits & 7;
+					let pad = (8 - ((offset + 3) & 7)) & 7;
+					mixed_bits += 3 + pad + 32 + 8 * n;
+					mixed_blocks.push(OutBlock::Stored { data: &input[pos..pos + n] });
+					pos += n;
+				}
+			}
+		}
+	}
+	let mixed_bytes = if last { mixed_bits.div_ceil(8) } else { (mixed_bits + 3).div_ceil(8) + 4 };
+	let whole_bytes = stored_size(input.len());
+	if whole_bytes < base_bytes.min(mixed_bytes) {
+		return stored_blocks(input, last);
+	}
+	if base_bytes <= mixed_bytes {
+		let mut bits = Bits::new(base_bytes);
+		let mut start = 0usize;
+		for (i, block) in base_blocks.iter().enumerate() {
+			let final_block = last && i + 1 == base_blocks.len();
+			write_block(&tokens[start..block.end], block.tree.as_ref(), final_block, &mut bits);
+			start = block.end;
+		}
+		let out = finish_stream(bits, last);
+		debug_assert_eq!(out.len(), base_bytes);
+		return out;
+	}
+	let mut bits = Bits::new(mixed_bytes);
+	let total = mixed_blocks.len();
+	for (i, block) in mixed_blocks.iter().enumerate() {
+		let final_block = last && i + 1 == total;
+		match block {
+			OutBlock::Coded { data, tree } => {
+				write_block(data, tree.as_ref(), final_block, &mut bits);
+			}
+			OutBlock::Stored { data } => write_stored(data, final_block, &mut bits),
+		}
+	}
+	let out = finish_stream(bits, last);
+	debug_assert_eq!(out.len(), mixed_bytes);
+	out
+}
+
+fn fixed_cost(tokens: &[u32]) -> usize {
+	let mut bits = 3 + FIXED.0[END] as usize;
+	for &token in tokens {
+		if token & 0x8000_0000 == 0 {
+			bits += FIXED.0[token as usize] as usize;
+		} else {
+			let len = ((token >> 16) & 0x1ff) as usize;
+			let li = LEN_INDEX[len] as usize;
+			let extra_len = if (8..28).contains(&li) { (li - 4) / 4 } else { 0 };
+			let (_, _, db) = dist_info((token & 0xffff) as u16);
+			bits += FIXED.0[257 + li] as usize + extra_len + 5 + db as usize;
+		}
+	}
+	bits
+}
+
+fn plan_leaf(tokens: &[u32]) -> (Option<Tree>, usize) {
+	let f = Frequencies::count(tokens);
+	let tree = build_tree(&f);
+	let dynamic = tree.code_bits(&f);
+	let fixed = 3 + FIXED.0[END] as usize + weighted_bits(&FIXED.0, &f.lit)
+		+ 5 * f.dist.iter().sum::<u32>() as usize;
+	let whole = dynamic.min(fixed) + f.extra_bits();
+	((dynamic <= fixed).then_some(tree), whole)
+}
+
+
+fn write_tokens_small(
+	tokens: &[u32], bits: &mut Bits,
+	lit_widths: &[u8; LIT_CODES], lit_codes: &[u16; LIT_CODES],
+	dist_widths: &[u8; DIST_CODES], dist_codes: &[u16; DIST_CODES],
+) {
+	bits.write_words(|words| {
+		for &token in tokens {
+			let (code, width) = if token & 0x8000_0000 == 0 {
+				(u64::from(lit_codes[token as usize]), lit_widths[token as usize])
+			} else {
+				let len = ((token >> 16) & 0x1ff) as usize;
+				let li = LEN_INDEX[len] as usize;
+				let sym = 257 + li;
+				let width = lit_widths[sym];
+				let extra_bits = if (8..28).contains(&li) { ((li - 4) / 4) as u8 } else { 0 };
+				let len_code = u32::from(lit_codes[sym]) | (((len - BASE[li]) as u32) << width);
+				let len_width = width + extra_bits;
+				let (dc, de, db) = dist_info((token & 0xffff) as u16);
+				let dw = dist_widths[dc as usize];
+				let dc = u32::from(dist_codes[dc as usize]) | (u32::from(de) << dw);
+				(u64::from(len_code) | (u64::from(dc) << len_width), len_width + dw + db)
+			};
+			words.put(code, width);
+		}
+		words.put(u64::from(lit_codes[END]), lit_widths[END]);
+	});
+}
+
+
+fn lengths(freq: &[u32], max_bits: u8, lens: &mut [u8]) {
+	if !simple_lengths(freq, max_bits, lens) {
+		fast_lengths::into::<35>(freq, max_bits, lens);
+	}
+}
+
+fn simple_lengths(freq: &[u32], max_bits: u8, lens: &mut [u8]) -> bool {
+	let mut keys = [0u64; 288];
+	let mut m = 0usize;
+	for (sym, &f) in freq.iter().enumerate() {
+		if f != 0 {
+			keys[m] = ((f as u64) << 16) | sym as u64;
+			m += 1;
+		}
+	}
+	if m == 0 {
+		return true;
+	}
+	if m == 1 {
+		lens[(keys[0] & 0xffff) as usize] = 1;
+		return true;
+	}
+	keys[..m].sort_unstable();
+	let mut weights = [0u32; 576];
+	let mut parent = [0u16; 576];
+	let mut leaf_i = 0usize;
+	let mut inner_i = m;
+	let mut next = m;
+	for _ in 0..m - 1 {
+		let mut picks = [(0u16, 0u32); 2];
+		for slot in &mut picks {
+			let take_leaf = leaf_i < m
+				&& (inner_i >= next || ((keys[leaf_i] >> 16) as u32) <= weights[inner_i]);
+			if take_leaf {
+				let w = (keys[leaf_i] >> 16) as u32;
+				*slot = (leaf_i as u16, w);
+				leaf_i += 1;
+			} else {
+				let idx = inner_i;
+				inner_i += 1;
+				*slot = (idx as u16, weights[idx]);
+			}
+		}
+		let (a, wa) = picks[0];
+		let (b, wb) = picks[1];
+		weights[next] = wa + wb;
+		parent[a as usize] = next as u16;
+		parent[b as usize] = next as u16;
+		next += 1;
+	}
+	parent[next - 1] = u16::MAX;
+	for i in 0..m {
+		let mut node = i;
+		let mut depth = 0u8;
+		while node != next - 1 {
+			node = parent[node] as usize;
+			depth += 1;
+			if depth > max_bits {
+				return false;
+			}
+		}
+		lens[(keys[i] & 0xffff) as usize] = depth;
+	}
+	true
 }

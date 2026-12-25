@@ -120,3 +120,66 @@ mod tests {
 		}
 	}
 }
+
+#[cfg(test)]
+mod stored_tests {
+	use super::Encoder;
+	use flate2::read::DeflateDecoder;
+	use std::io::Read;
+
+	fn decode(data: &[u8]) -> Vec<u8> {
+		let mut out = Vec::new();
+		DeflateDecoder::new(data).read_to_end(&mut out).unwrap();
+		out
+	}
+
+	fn append_noise(out: &mut Vec<u8>, len: usize, mut state: u32) {
+		for _ in 0..len {
+			state ^= state << 13;
+			state ^= state >> 17;
+			state ^= state << 5;
+			out.push((state >> 24) as u8);
+		}
+	}
+
+	#[test]
+	fn general_encoder_handles_local_stored_regions() {
+		let mut input = Vec::new();
+		for i in 0..8 {
+			let text = b"repeated report entry with different padding 00000001\n";
+			for n in 0..(1200 + i * 137) {
+				input.extend_from_slice(text);
+				if n % 17 == 0 {
+					input.extend_from_slice(format!("row {n}\n").as_bytes());
+				}
+			}
+			append_noise(&mut input, if i % 2 == 0 { 2048 } else { 3073 }, 0x1234_5678 + i as u32);
+		}
+		let mut encoder = Encoder::new();
+		for level in [1, 6, 9] {
+			let encoded = encoder.encode(&input, true, level);
+			assert_eq!(decode(&encoded), input, "level {level}");
+			let again = encoder.encode(&input, true, level);
+			assert_eq!(encoded, again, "deterministic level {level}");
+		}
+	}
+
+	#[test]
+	fn general_encoder_handles_large_stored_regions() {
+		let mut input = Vec::new();
+		let row = b"alpha=123,beta=456,gamma=abcdefghijklmnop\n";
+		for _ in 0..8000 {
+			input.extend_from_slice(row);
+		}
+		append_noise(&mut input, 150_000, 0x9e37_79b9);
+		for _ in 0..8000 {
+			input.extend_from_slice(row);
+		}
+		let mut encoder = Encoder::new();
+		for level in [1, 6, 9] {
+			let encoded = encoder.encode(&input, true, level);
+			assert_eq!(decode(&encoded), input, "level {level}");
+			assert!(encoded.len() < input.len() / 2, "level {level}: {}", encoded.len());
+		}
+	}
+}

@@ -1,4 +1,4 @@
-use super::deflate::{encode_blocks, encode_periodic, stored_blocks};
+use super::deflate::{StoredRange, encode_blocks, encode_mixed, encode_periodic, stored_blocks};
 use super::matching::{Matcher, short_period};
 use super::strategies::{
 	PERIOD_PROBE_INTERVAL, Step, periodic_detect, periodic_emit, step, tuning,
@@ -32,6 +32,7 @@ impl Encoder {
 		let (mut pos, mut misses, mut matches) = (0usize, 0u32, 0usize);
 		let mut next_period_probe = 0usize;
 		let mut unindexed_from: Option<usize> = None;
+		let mut stored_ranges: Vec<StoredRange> = Vec::new();
 		while pos + 4 <= input.len() {
 			if pos >= next_period_probe {
 				if let Some((period, end)) = periodic_detect(input, pos) {
@@ -66,6 +67,12 @@ impl Encoder {
 				&mut matches,
 			) {
 				Step::Continue => {}
+				Step::Raw(start, end) => {
+					let token_end = self.tokens.len();
+					let token_start = token_end - (end - start);
+					stored_ranges.push(StoredRange { token_start, token_end, start, end });
+					next_period_probe = pos;
+				}
 				Step::Stored => return stored_blocks(input, last),
 				Step::Done => break,
 			}
@@ -77,6 +84,10 @@ impl Encoder {
 		if matches == 0 {
 			return stored_blocks(input, last);
 		}
-		encode_blocks(input, &self.tokens, last)
+		if stored_ranges.is_empty() {
+			encode_blocks(input, &self.tokens, last)
+		} else {
+			encode_mixed(input, &self.tokens, &stored_ranges, last)
+		}
 	}
 }

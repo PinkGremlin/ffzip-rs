@@ -48,6 +48,19 @@ impl Bits {
 		self.used = writer.used & 7;
 	}
 
+	pub(crate) fn align(&mut self) {
+		if self.used != 0 {
+			self.bytes.push(self.bits as u8);
+			self.bits = 0;
+			self.used = 0;
+		}
+	}
+
+	pub(crate) fn put_raw(&mut self, data: &[u8]) {
+		debug_assert_eq!(self.used, 0);
+		debug_assert_eq!(self.bits, 0);
+		self.bytes.extend_from_slice(data);
+	}
 	pub(crate) fn finish(mut self) -> Vec<u8> {
 		if self.used != 0 {
 			self.bytes.push(self.bits as u8);
