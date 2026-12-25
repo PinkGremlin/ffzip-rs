@@ -20,6 +20,7 @@
 //! It can extract separate small DEFLATE entries in parallel. Parallel extraction
 //! within a single large entry requires the chunk index written by ffzip.
 
+mod codec;
 mod handlers;
 
 use std::fmt;
