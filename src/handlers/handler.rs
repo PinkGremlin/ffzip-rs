@@ -15,6 +15,13 @@ use super::common::{
 use super::workers::{Job, ReorderBuffer, WorkerPool};
 
 fn normalize_arcname(name: &str) -> Res<String> {
+	let path = Path::new(name);
+	let mut parts = path.components();
+	let name = if matches!(parts.next(), Some(Component::Prefix(_))) && path.is_absolute() {
+		parts.as_path().to_str().unwrap_or(name)
+	} else {
+		name
+	};
 	let mut slashy: String = name
 		.chars()
 		.map(|c| if c == '\\' { '/' } else { c })

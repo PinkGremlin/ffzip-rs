@@ -30,7 +30,7 @@ fn compresses_and_extracts_directories() {
 	ffzip_rs::compress(&archive, &[src.as_path()], 2, 6).unwrap();
 	ffzip_rs::extract(&archive, &out, 2).unwrap();
 
-	let base = out.join(src.strip_prefix("/").unwrap());
+	let base = out.join(src.strip_prefix(src.ancestors().last().unwrap()).unwrap());
 	assert_eq!(fs::read(base.join("a.txt")).unwrap(), b"alpha");
 	assert_eq!(fs::read(base.join("sub/b.txt")).unwrap(), b"beta");
 	assert!(base.join("empty").is_dir());
