@@ -3,8 +3,9 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use flate2::{Decompress, FlushDecompress, Status};
 
+use crate::codec::Encoder;
 use super::common::SLOT_BUF;
 
 pub(crate) struct Job {
@@ -63,7 +64,7 @@ pub(crate) struct WorkerPool {
 }
 
 impl WorkerPool {
-	pub(crate) fn new(nthreads: usize, level: Compression) -> Self {
+	pub(crate) fn new(nthreads: usize, level: u32) -> Self {
 		let cap = nthreads + 2;
 		let (work_tx, work_rx) = mpsc::sync_channel::<Work>(cap);
 		let (res_tx, res_rx) = mpsc::sync_channel::<Finished>(cap);
@@ -116,8 +117,8 @@ impl Drop for WorkerPool {
 	}
 }
 
-fn worker_loop(rx: Arc<Mutex<Receiver<Work>>>, tx: SyncSender<Finished>, level: Compression) {
-	let mut comp = None;
+fn worker_loop(rx: Arc<Mutex<Receiver<Work>>>, tx: SyncSender<Finished>, level: u32) {
+	let mut encoder = None;
 	let mut decomp = None;
 	loop {
 		let work = {
@@ -131,7 +132,7 @@ fn worker_loop(rx: Arc<Mutex<Receiver<Work>>>, tx: SyncSender<Finished>, level: 
 		let result = if job.inflate {
 			inflate_job(decomp.get_or_insert_with(|| Decompress::new(false)), &job)
 		} else {
-			deflate_job(comp.get_or_insert_with(|| Compress::new(level, false)), &job)
+			deflate_job(encoder.get_or_insert_with(Encoder::new), level, &job)
 		};
 		if tx.send((result, job.input)).is_err() {
 			break;
@@ -139,55 +140,10 @@ fn worker_loop(rx: Arc<Mutex<Receiver<Work>>>, tx: SyncSender<Finished>, level: 
 	}
 }
 
-fn deflate_job(comp: &mut Compress, job: &Job) -> JobResult {
-	comp.reset();
+fn deflate_job(encoder: &mut Encoder, level: u32, job: &Job) -> JobResult {
 	let crc = crc32fast::hash(&job.input);
-	let mut out = Vec::with_capacity(SLOT_BUF);
-	let flush = if job.last {
-		FlushCompress::Finish
-	} else {
-		FlushCompress::Sync
-	};
-	let mut in_pos = 0usize;
-	loop {
-		let before_in = comp.total_in() as usize;
-		let before_out = comp.total_out() as usize;
-		let status = match comp.compress_vec(&job.input[in_pos..], &mut out, flush) {
-			Ok(s) => s,
-			Err(e) => {
-				return JobResult {
-					idx: job.idx,
-					output: Vec::new(),
-					crc: 0,
-					err: Some(format!("deflate failed: {}", e)),
-				}
-			}
-		};
-		let din = comp.total_in() as usize - before_in;
-		let dout = comp.total_out() as usize - before_out;
-		in_pos += din;
-		if job.last {
-			if status == Status::StreamEnd {
-				break;
-			}
-		} else if in_pos == job.input.len() && out.len() < out.capacity() {
-			break;
-		}
-		if din == 0 && dout == 0 {
-			return JobResult {
-				idx: job.idx,
-				output: Vec::new(),
-				crc: 0,
-				err: Some("deflate stalled".to_string()),
-			};
-		}
-	}
-	JobResult {
-		idx: job.idx,
-		output: out,
-		crc,
-		err: None,
-	}
+	let output = encoder.encode(&job.input, job.last, level);
+	JobResult { idx: job.idx, output, crc, err: None }
 }
 
 fn inflate_job(decomp: &mut Decompress, job: &Job) -> JobResult {

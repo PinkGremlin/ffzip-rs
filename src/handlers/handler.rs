@@ -3,7 +3,7 @@ use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crc32fast::Hasher;
-use flate2::{Compression, Decompress, FlushDecompress, Status};
+use flate2::{Decompress, FlushDecompress, Status};
 
 use super::archive::{
 	chunk_table_valid, finish_archive, make_local_header, parse_extra, DirectoryReader,
@@ -599,7 +599,7 @@ fn extract_archive(archive: &str, outdir: &str, nthreads: usize) -> Res<()> {
 	{
 		return Err(format!("not a directory: {}", outdir));
 	}
-	let pool = WorkerPool::new(nthreads, Compression::best());
+	let pool = WorkerPool::new(nthreads, 0);
 	let mut directory = DirectoryReader::new(cd_off, cd_end);
 	let mut name_bytes = Vec::new();
 	let mut ex = Vec::new();
@@ -777,7 +777,7 @@ pub fn handle_compress(archive: &str, files: &[String], nthreads: usize, level: 
 		}
 		return finish_archive(&mut out, &entries);
 	}
-	let pool = WorkerPool::new(nthreads, Compression::new(level));
+	let pool = WorkerPool::new(nthreads, level);
 	let mut i = 0usize;
 	while i < files.len() {
 		let mut input =
